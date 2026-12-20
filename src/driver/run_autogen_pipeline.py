@@ -2584,15 +2584,29 @@ def _deterministic_select_and_plan(
 
     planner_role = f"planner_{mode_name}"
     allowed_api_ids = {str(row.get("api_id") or "").strip() for row in selected_all if str(row.get("api_id") or "").strip()}
-    planner = planner_call(
-        llm_call=lambda p: llm_call(planner_role, PLANNER_SYS, p),
-        user_goal=user_goal,
-        ranked_top=selected_all,
-        subtasks=subtasks,
-        prompt_path=planner_prompt_path,
-        planner_candidate_mode=planner_candidate_mode,
-        planner_top_n_cap=_planner_top_n_cap(),
-    )
+
+    def invoke_planner(goal):
+        # All retries use the same persisted pool. Invocation does not imply a valid response.
+        try:
+            return planner_call(
+                llm_call=lambda p: llm_call(planner_role, PLANNER_SYS, p),
+                user_goal=goal,
+                ranked_top=selected_all,
+                subtasks=subtasks,
+                prompt_path=planner_prompt_path,
+                planner_candidate_mode=planner_candidate_mode,
+                planner_top_n_cap=_planner_top_n_cap(),
+            )
+        except Exception as exc:
+            _write_json(mode_dir / "planner_failure.json", {
+                "mode": mode_name,
+                "failure_stage": "planner",
+                "failure_reason": type(exc).__name__,
+                "planner_called": True,
+            })
+            raise
+
+    planner = invoke_planner(user_goal)
     planner_override_attempted = False
     unapproved_api_ids = _unapproved_planner_api_ids(planner, allowed_api_ids)
     if unapproved_api_ids:
@@ -2610,19 +2624,13 @@ def _deterministic_select_and_plan(
             f"[{out_dir.name}] mode={mode_name} planner_selected_unapproved_api "
             f"unapproved={unapproved_api_ids}; retrying once"
         )
-        planner = planner_call(
-            llm_call=lambda p: llm_call(planner_role, PLANNER_SYS, p),
-            user_goal=_planner_retry_goal(
+        planner = invoke_planner(
+            _planner_retry_goal(
                 user_goal,
                 unapproved_api_ids,
                 allowed_api_ids,
                 planner_candidate_mode=planner_candidate_mode,
-            ),
-            ranked_top=selected_all,
-            subtasks=subtasks,
-            prompt_path=planner_prompt_path,
-            planner_candidate_mode=planner_candidate_mode,
-            planner_top_n_cap=_planner_top_n_cap(),
+            )
         )
         retry_unapproved_api_ids = _unapproved_planner_api_ids(planner, allowed_api_ids)
         if retry_unapproved_api_ids:
@@ -2670,14 +2678,8 @@ def _deterministic_select_and_plan(
         log_line(
             f"[{out_dir.name}] mode={mode_name} planner did not choose exactly one API per subtask; retrying once"
         )
-        planner = planner_call(
-            llm_call=lambda p: llm_call(planner_role, PLANNER_SYS, p),
-            user_goal=_planner_one_api_retry_goal(user_goal, one_api_issues),
-            ranked_top=selected_all,
-            subtasks=subtasks,
-            prompt_path=planner_prompt_path,
-            planner_candidate_mode=planner_candidate_mode,
-            planner_top_n_cap=_planner_top_n_cap(),
+        planner = invoke_planner(
+            _planner_one_api_retry_goal(user_goal, one_api_issues)
         )
         retry_unapproved_api_ids = _unapproved_planner_api_ids(planner, allowed_api_ids)
         retry_one_api_issues = _planner_one_api_per_subtask_issues(planner, subtasks, selected_all)
@@ -2720,14 +2722,8 @@ def _deterministic_select_and_plan(
         log_line(
             f"[{out_dir.name}] mode={mode_name} planner did not preserve fixed selected APIs; retrying once"
         )
-        planner = planner_call(
-            llm_call=lambda p: llm_call(planner_role, PLANNER_SYS, p),
-            user_goal=_planner_fixed_one_retry_goal(user_goal, fixed_one_issues),
-            ranked_top=selected_all,
-            subtasks=subtasks,
-            prompt_path=planner_prompt_path,
-            planner_candidate_mode=planner_candidate_mode,
-            planner_top_n_cap=_planner_top_n_cap(),
+        planner = invoke_planner(
+            _planner_fixed_one_retry_goal(user_goal, fixed_one_issues)
         )
         retry_unapproved_api_ids = _unapproved_planner_api_ids(planner, allowed_api_ids)
         retry_fixed_one_issues = _planner_one_api_per_subtask_issues(planner, subtasks, selected_all)
@@ -3336,12 +3332,12 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                         failure = {**exc.payload, "error": str(exc)}
                         planner_selection_k_by_mode_subtask[mode] = exc.selection_trace
                     else:
-                        failure = {"mode": mode, "failure_reason": type(exc).__name__, "error": str(exc)}
+                        failure = {"mode": mode, "failure_reason": type(exc).__name__, "error": type(exc).__name__}
                     planner_failures.append(failure)
                     summary_selected[f"{mode}_planner_status"] = "failed"
-                    summary_selected[f"{mode}_planner_error"] = str(exc)
+                    summary_selected[f"{mode}_planner_error"] = failure["error"]
                     (out_dir / mode / "planner_error.txt").parent.mkdir(parents=True, exist_ok=True)
-                    (out_dir / mode / "planner_error.txt").write_text(str(exc), encoding="utf-8")
+                    (out_dir / mode / "planner_error.txt").write_text(failure["error"], encoding="utf-8")
                     if run_status == "completed":
                         run_status = "completed_with_warnings"
                     log_error_event(
@@ -3353,7 +3349,7 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                             **failure,
                         }
                     )
-                    log_line(f"[{run_label}] mode={mode} planner failed: {exc}")
+                    log_line(f"[{run_label}] mode={mode} planner failed: {failure['error']}")
             if eval_out is not None:
                 try:
                     finalize_reports(out_dir, evaluation_outputs["candidate_api_rankings_rows_json"], eval_out)

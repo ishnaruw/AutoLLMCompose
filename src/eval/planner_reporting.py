@@ -63,16 +63,22 @@ def reconcile(frame: pd.DataFrame, run: Path | None):
     plans = {}
     called = {}
     for mode in MODE_ORDER:
-        failure = _read(run / mode / "planner_failure.json") if run else None
+        if not run:
+            continue
+        failure_path = run / mode / "planner_failure.json"
+        failure = _read(failure_path)
         if isinstance(failure, dict) and isinstance(failure.get("planner_called"), bool):
             # The driver writes selected pools before precheck. A failed mode has no accepted plan.
             called[mode] = failure["planner_called"]
             plans[mode] = []
             continue
-        plan = _read(run / mode / "4_planner.json") if run else None
+        # Legacy errors cannot establish whether the planner was reached.
+        if failure_path.exists() or (run / mode / "planner_error.txt").exists():
+            continue
+        plan = _read(run / mode / "4_planner.json")
         primary = plan.get("primary_plan") if isinstance(plan, dict) else None
         steps = primary.get("steps") if isinstance(primary, dict) else None
-        if _ids(steps) is not None and all(s.get("subtask_id") is not None for s in steps):
+        if _ids(steps) and all(str(s.get("subtask_id") or "").strip() for s in steps):
             plans[mode] = steps
             called[mode] = True
 

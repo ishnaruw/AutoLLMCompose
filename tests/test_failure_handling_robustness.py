@@ -1,6 +1,8 @@
 import json
 from dataclasses import replace
 
+import pytest
+
 from src.agents.planner import _repair_planner_payload
 from src.agents.ranker import _exception_reason, _failure_metadata
 from src.core.retry import classify_retryable_error
@@ -222,6 +224,39 @@ def _planner_payload(api_ids_by_subtask):
         "selected_api_ids": selected_api_ids,
         "overall_rationale": "The planner composes the fixed selected APIs.",
     }
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_planner_schema_retry_preserves_call_evidence(tmp_path, recover):
+    prompts = []
+
+    def fake_llm(_role, _system, prompt):
+        prompts.append(prompt)
+        if recover and len(prompts) == 2:
+            return json.dumps(_planner_payload([("1", "news")]))
+        return "invalid synthetic response"
+
+    def plan():
+        return _deterministic_select_and_plan(
+            "qos_topsis", [{"id": 1, "description": "find news"}],
+            {"1": [{"api_id": "news", "mode_rank": 1}]}, {"1": 1},
+            fake_llm, "Find news.", tmp_path, _prompt_file(tmp_path),
+        )
+
+    if recover:
+        plan()
+    else:
+        with pytest.raises(ValueError):
+            plan()
+        failure = (tmp_path / "qos_topsis/planner_failure.json").read_text()
+        assert "invalid synthetic response" not in failure
+        assert json.loads(failure)["failure_reason"] == "ValueError"
+    assert len(prompts) == 2 and all('"api_id": "news"' in prompt for prompt in prompts)
+    rows = [{"Mode": "qos_topsis", "Sub Task": "1", "Selected_API": "news", "Mode Rank": 1}]
+    audit = annotate_rows(rows, tmp_path)[0]
+    assert audit["planner_called"] is True
+    assert audit["selected_ids"] == audit["passed_ids"] == ["news"]
+    assert audit["planned_ids"] == (["news"] if recover else [])
 
 
 def test_selection_passes_exactly_one_api_per_subtask_to_planner(tmp_path, monkeypatch):

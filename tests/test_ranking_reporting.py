@@ -103,6 +103,24 @@ class PlannerReportTests(unittest.TestCase):
         self.assertIsNone(audit[1]["planned_count"])
         self.assertEqual(self.rows[-1]["In Primary Plan"], "")
 
+    def test_empty_plan_and_legacy_failures_do_not_confirm_invocation(self):
+        self.evidence("no_qos", "z", "z")
+        folder = self.run / "no_qos"
+        for name, value in (
+            ("planner_error.txt", "unknown stage"),
+            ("planner_failure.json", '{"planner_called":"false"}'),
+            ("planner_failure.json", "{"),
+            ("4_planner.json", '{"primary_plan":{"steps":[]}}'),
+        ):
+            with self.subTest(name=name, value=value):
+                path = folder / name
+                path.write_text(value)
+                audit = annotate_rows(self.rows, self.run)[0]
+                self.assertEqual(audit["selected_ids"], ["z"])
+                for key in ("planner_called", "passed_ids", "planned_ids"):
+                    self.assertIsNone(audit[key])
+                path.unlink()
+
     def test_unranked_input_after_confirmed_call(self):
         self.evidence("qos_hybrid", "x", "x")
         audit = annotate_rows(self.rows, self.run)

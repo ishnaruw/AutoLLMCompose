@@ -89,6 +89,9 @@ def test_export_distinguishes_candidate_and_plan_denominators(tmp_path):
                 pool.write_text("{")
                 plan.write_text("{")
             else:
+                if choice == "":
+                    # A known failed call has an empty accepted plan and a confirmed input pool.
+                    (folder / "planner_failure.json").write_text(json.dumps({"planner_called": True}))
                 steps = [{"subtask_id": 1, "api_id": api} for api in choice]
                 plan.write_text(json.dumps({"primary_plan": {"steps": steps}}))
         rows.to_excel(run / "candidate_api_rankings.xlsx", index=False)
