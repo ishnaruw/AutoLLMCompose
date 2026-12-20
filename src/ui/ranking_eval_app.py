@@ -30,7 +30,7 @@ import streamlit as st
 warnings.filterwarnings("ignore", message="coroutine 'expire_cache' was never awaited", category=RuntimeWarning)
 
 from src.eval import ranking_metrics as _ranking_metrics  # noqa: E402
-from src.llm.backends import fireworks_model_options  # noqa: E402
+from src.llm.backends import OPENROUTER_MODEL, fireworks_model_options  # noqa: E402
 from src.ui import composition_visualization_helpers as viz  # noqa: E402
 from src.ui.ranking_reports import SAVED_REPORTS, load_saved_reports, planner_view
 from src.ui.live_demo_deep_dive import render_live_demo_deep_dive  # noqa: E402
@@ -69,6 +69,7 @@ QUERIES_PATH = PROJECT_ROOT / "data/queries/all_user_query.jsonl"
 PROVIDER_MODELS = {
     "mistral": ["mistral-small-latest", "mistral-large-latest"],
     "fireworks": fireworks_model_options(),
+    "openrouter": [OPENROUTER_MODEL],
     "groq": ["multi", "llama-3.3-70b-versatile"],
     "lmstudio": ["meta-llama-3.1-8b-instruct"],
     "lmstudio_qwen": ["qwen2.5-3b-instruct.gguf"],
@@ -832,7 +833,7 @@ def render_query_run_explorer() -> None:
         selected_query_ids = [str(query["id"]) for query in selected_queries]
 
         provider = st.selectbox("Provider", list(PROVIDER_MODELS.keys()), index=0)
-        model_options = PROVIDER_MODELS[provider] + ["Custom..."]
+        model_options = PROVIDER_MODELS[provider] + ([] if provider == "openrouter" else ["Custom..."])
         model_choice = st.selectbox("Model", model_options)
         model = st.text_input("Custom model", value="") if model_choice == "Custom..." else model_choice
         run_tag = st.text_input("Run tag", value=DEFAULT_EXPERIMENT_RUN_TAG)

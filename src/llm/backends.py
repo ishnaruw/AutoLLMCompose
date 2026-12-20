@@ -8,7 +8,7 @@ from urllib import error, parse, request
 
 from src.config import CONFIG
 from src.core.retry import call_with_backoff, classify_retryable_error, is_request_too_large_error
-from src.core.run_logging import log_line, record_model_switch, record_model_usage
+from src.core.run_logging import log_line, record_model_switch, record_model_usage, record_openrouter_call
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_AZURE_FOUNDRY_API_VERSION = "2024-05-01-preview"
@@ -731,6 +731,111 @@ class TogetherBackend(BaseBackend):
         return r.choices[0].message.content or ""
 
 
+OPENROUTER_MODEL = "openai/gpt-oss-120b:free"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+class OpenRouterBackend(BaseBackend):
+    """Free-only OpenRouter route. The pipeline owns transient retries."""
+
+    provider = "openrouter"
+
+    def __init__(self, model: Optional[str] = None):
+        if model is not None and model != OPENROUTER_MODEL:
+            raise ValueError(f"OpenRouter is restricted to {OPENROUTER_MODEL}")
+        key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+        if not key:
+            raise RuntimeError("OPENROUTER_API_KEY missing")
+        if OpenAI is None:
+            raise RuntimeError("openai package is not installed")
+        self.model_name = OPENROUTER_MODEL
+        self._client = OpenAI(api_key=key, base_url=OPENROUTER_BASE_URL, timeout=120, max_retries=0)
+
+    def _chat_raw(
+        self, system_message, user_prompt, temperature, force_json, max_tokens=None, timeout_seconds=None
+    ):
+        options = {}
+        if force_json:
+            options["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            options["max_tokens"] = max_tokens
+        if timeout_seconds is not None:
+            options["timeout"] = timeout_seconds
+        event = {
+            "model": OPENROUTER_MODEL,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "cost": None,
+            "error": None,
+        }
+        try:
+            response = self._client.chat.completions.create(
+                model=OPENROUTER_MODEL,
+                messages=[
+                    {"role": "system", "content": system_message},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+                extra_body={
+                    "provider": {
+                        "allow_fallbacks": False,
+                        "max_price": {"prompt": 0, "completion": 0, "request": 0},
+                    }
+                },
+                **options,
+            )
+            usage = getattr(response, "usage", None)
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
+                value = getattr(usage, key, None)
+                if isinstance(value, (int, float)):
+                    event[key] = value
+            error = getattr(response, "error", None)
+            if error or not response.choices:
+                status = error.get("code") if isinstance(error, dict) else None
+                raise _openrouter_error(status)
+            choice = response.choices[0]
+            content = choice.message.content
+            if not content or not content.strip():
+                raise OpenRouterError("OpenRouter empty completion")
+            return content
+        except Exception as exc:
+            # Never forward SDK response bodies, prompts, headers or credentials to run logs.
+            status = getattr(exc, "status_code", None)
+            headers = getattr(getattr(exc, "response", None), "headers", {})
+            if isinstance(exc, OpenRouterError):
+                failure = exc
+            elif isinstance(exc, (TimeoutError, ConnectionError)) or type(exc).__name__ in (
+                "APIConnectionError",
+                "APITimeoutError",
+            ):
+                failure = OpenRouterError("OpenRouter connection timeout or reset")
+            else:
+                failure = _openrouter_error(status, headers.get("retry-after"), type(exc).__name__)
+            event["error"] = str(failure)
+            raise failure from None
+        finally:
+            record_openrouter_call(event)
+
+
+class OpenRouterError(RuntimeError):
+    pass
+
+
+def _openrouter_error(status, retry_after=None, kind="invalid response"):
+    code = str(status)
+    if not code.isdigit() or len(code) != 3:
+        return OpenRouterError(f"OpenRouter {kind}")
+    message = f"OpenRouter HTTP {code}"
+    if code == "408":
+        message += " request timeout"
+    elif code.startswith("5"):
+        message += " service unavailable"
+    if retry_after and str(retry_after).isdigit():
+        message += f" try again in {int(retry_after)}s"
+    return OpenRouterError(message)
+
+
 class FireworksBackend(BaseBackend):
     provider = "fireworks"
 
@@ -891,6 +996,8 @@ def make_backend(provider: Optional[str] = None, model: Optional[str] = None) ->
                 backends=[GroqBackend(model=model_name) for model_name in groq_experiment_model_pool()],
             )
         return GroqBackend(model=model)
+    if provider == "openrouter":
+        return OpenRouterBackend(model=model)
     if provider in ("fireworks", "fireworks_ai"):
         return FireworksBackend(model=model)
     if provider in ("together", "together_ai"):

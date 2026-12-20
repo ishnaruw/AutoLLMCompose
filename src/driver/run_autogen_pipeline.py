@@ -210,6 +210,7 @@ def choose_provider_interactive() -> str:
         ("fireworks", "Fireworks AI"),
         ("lmstudio", "LM Studio (local, meta-llama-3.1-8b-instruct)"),
         ("lmstudio_qwen", "LM Studio Qwen (local, qwen2.5-3b-instruct.gguf)"),
+        ("openrouter", "OpenRouter (GPT-OSS 120B free)"),
     ]
     print("\nSelect model provider:")
     for i, (_, label) in enumerate(options, start=1):
@@ -290,7 +291,7 @@ def _parse_args() -> argparse.Namespace:
         help="Comma-separated query ids to run, such as q01,q03. If omitted, interactive selection is used.",
     )
     parser.add_argument("--query-id", action="append", help="Query id to run. Can be passed multiple times.")
-    parser.add_argument("--provider", help="LLM provider, such as mistral, fireworks, groq, lmstudio, or lmstudio_qwen.")
+    parser.add_argument("--provider", help="LLM provider, such as mistral, fireworks, openrouter, groq, lmstudio, or lmstudio_qwen.")
     parser.add_argument("--model", help="Model name for the selected provider.")
     parser.add_argument("--run-tag", help="Optional folder under results/logs for this batch.")
     parser.add_argument("--queries-path", default=str(ALL_QUERIES_PATH), help="Path to JSONL query file.")
@@ -2990,7 +2991,7 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                     query_id=query_id,
                     output_dir=eval_dir,
                     cache_path=eval_cache,
-                    provider=provider or "azure",
+                    provider=provider_label,
                     model=model,
                 )
                 functional_match_map = _load_functional_match_map(retrieval_functional_match_rows_path)
@@ -3022,7 +3023,7 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                         query_id=query_id,
                         output_dir=hybrid_eval_dir,
                         cache_path=eval_cache,
-                        provider=provider or "azure",
+                        provider=provider_label,
                         model=model,
                     )
                     hybrid_functional_match_map = _load_functional_match_map(hybrid_functional_match_rows_path)
@@ -3264,7 +3265,7 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                 query_id=query_id,
                 output_dir=eval_dir,
                 cache_path=eval_cache,
-                provider=provider or "azure",
+                provider=provider_label,
                 model=model,
                 retrieval_functional_match_rows_path=retrieval_functional_match_rows_path,
             )

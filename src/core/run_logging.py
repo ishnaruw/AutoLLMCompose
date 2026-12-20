@@ -181,6 +181,15 @@ def configure_model_usage(
     return _MODEL_USAGE_PATH
 
 
+def record_openrouter_call(event: dict) -> None:
+    """One sanitized usage row per SDK request, including failed attempts."""
+    if _MODEL_USAGE_PATH is None:
+        return
+    with _STRUCTURED_LOG_LOCK:
+        with _MODEL_USAGE_PATH.with_name("openrouter_calls.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"timestamp": _timestamp(), **event}) + "\n")
+
+
 def record_model_usage(*, provider: str, model: str, role_name: str | None = None) -> None:
     if _MODEL_USAGE_PATH is None or not model:
         return

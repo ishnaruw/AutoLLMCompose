@@ -115,6 +115,9 @@ GROQ_MULTI_MODELS=llama-3.3-70b-versatile,openai/gpt-oss-120b,openai/gpt-oss-20b
 GROQ_MULTI_SAME_MODEL_RETRIES=2
 GROQ_MULTI_COMPLETION_TOKEN_RESERVE=2500
 
+# OpenRouter (free route only)
+OPENROUTER_API_KEY=
+
 # Fireworks AI
 FIREWORKS_API_KEY=
 FIREWORKS_BASE_URL=https://api.fireworks.ai/inference/v1
@@ -155,6 +158,7 @@ azure
 mistral
 groq
 fireworks, fireworks_ai
+openrouter
 together, together_ai
 google, gemini
 azure_foundry, foundry, azure-deepseek, deepseek
@@ -164,6 +168,34 @@ lmstudio_qwen, lmstudio_native, local_qwen
 
 For Groq, pass `--model multi` or set `GROQ_MULTI_MODEL_MODE=true` to enable
 multi-model failover across `GROQ_MULTI_MODELS`.
+
+### OpenRouter
+
+Set `OPENROUTER_API_KEY` in the local `.env` and select `openrouter` under
+**Run Experiments** or pass `--provider openrouter`. The backend uses
+`https://openrouter.ai/api/v1` and accepts only `openai/gpt-oss-120b:free`.
+It disables provider fallback and sets prompt, completion and per-request
+price ceilings to zero. No other model is tried if the free route is unavailable.
+
+**Known limitation (19 December 2026).** The single live connectivity check
+returned HTTP 404. The cause is unresolved. No token or cost data was returned,
+no fallback was attempted and the live q01 smoke test did not run. The successful
+q01 replay used saved responses and mocked retrieval. Live operation remains
+unverified.
+
+For one explicit connectivity request, choose a fresh output directory.
+
+```bash
+.venv/bin/python -m smoke.openrouter_check --output results/logs/openrouter_check_01
+```
+
+The check has no retries. During pipeline runs, the existing backoff wrapper
+retries rate limits and transient service or connection errors on the same model.
+Each run records request counts in `model_usage.json` and individual attempts in
+`openrouter_calls.jsonl`. Missing usage or cost is recorded as null.
+HTTP 404 ends the request without switching models. Verify the free endpoint
+and routing availability before starting an experiment. The standard driver
+runs all four composition strategies per query.
 
 ## Runtime Data
 
