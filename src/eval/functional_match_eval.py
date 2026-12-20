@@ -15,6 +15,7 @@ from src.core.output_schemas import FunctionalMatchOutput, validate_output_schem
 from src.core.run_logging import log_line, log_warning_event
 from src.core.retry import call_with_backoff
 from src.eval.candidate_api_rankings_excel import write_candidate_api_rankings_excel
+from src.eval.planner_reporting import annotate_rows
 from src.eval.functional_match_prompt import build_llm_prompt
 from src.llm.autogen_gateway import call_autogen_gateway
 from src.llm.backends import make_backend
@@ -325,28 +326,6 @@ def _functional_match_comment_value(item: Dict[str, Any]) -> str:
 
 def _is_failure_row(item: Dict[str, Any]) -> bool:
     return _truthy(item.get("failure_flag")) or _truthy(item.get("exclude_from_ranking_eval"))
-
-
-def _planner_k_by_subtask(
-    *,
-    query_id: str,
-    subtasks: List[Dict[str, Any]],
-    shared_candidates: Dict[str, List[Dict[str, Any]]],
-    cache: Dict[str, Dict[str, Any]],
-) -> Dict[str, int]:
-    planner_k: Dict[str, int] = {}
-    for sub in subtasks:
-        sid = str(sub.get("id"))
-        matched_api_ids: set[str] = set()
-        for item in shared_candidates.get(sid, []):
-            api_id = str(item.get("api_id", ""))
-            if not api_id:
-                continue
-            rel_info = cache.get(f"{query_id}_{sid}_{api_id}", {})
-            if _functional_match_value(rel_info) == 1:
-                matched_api_ids.add(api_id)
-        planner_k[sid] = len(matched_api_ids)
-    return planner_k
 
 
 def _parse_results_with_issue(
@@ -926,12 +905,6 @@ def evaluate_query(*, query_dir: Path, query_id: Optional[str], provider: str, m
     cache = _load_cache(cache_path)
     duplicate_flags = _build_duplicate_flag_map(ranked_by_mode)
     hallucination_flags = _build_hallucination_flag_map(ranked_by_mode, shared_candidates, set(catalog.keys()))
-    planner_k_by_subtask = _planner_k_by_subtask(
-        query_id=query_id,
-        subtasks=subtasks,
-        shared_candidates=shared_candidates,
-        cache=cache,
-    )
     rows: List[Dict[str, Any]] = []
     subtask_map = {str(sub.get("id")): str(sub.get("description", "")) for sub in subtasks}
     retrieved_lookup: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -946,13 +919,7 @@ def evaluate_query(*, query_dir: Path, query_id: Optional[str], provider: str, m
             sid = str(item.get("subtask_id") or "")
             purpose = subtask_map.get(sid, "")
             api_id = str(item.get("api_id", ""))
-            planner_k = int(planner_k_by_subtask.get(sid, 0) or 0)
-            planner_threshold = planner_k if planner_k > 0 else 5
             mode_rank = item.get("mode_rank")
-            try:
-                selected_for_planner = int(mode_rank or 0) <= planner_threshold
-            except Exception:
-                selected_for_planner = False
             if _is_failure_row(item):
                 rel_info = cache.get(
                     f"{query_id}_{sid}_{api_id}",
@@ -983,8 +950,6 @@ def evaluate_query(*, query_dir: Path, query_id: Optional[str], provider: str, m
                     "Is Duplicated? (0/1)": duplicate_flags.get((mode, sid, api_id), 0),
                     "Functional Match (0/1)": functional_match,
                     "Used in Ranking": "No",
-                    "Selected for Planner": "No",
-                    "Planner Selection K": planner_k,
                     "Failure Flag": 1,
                     "Failure Stage": item.get("failure_stage", ""),
                     "Failure Reason": item.get("failure_reason", ""),
@@ -1037,8 +1002,6 @@ def evaluate_query(*, query_dir: Path, query_id: Optional[str], provider: str, m
                 "Is Duplicated? (0/1)": duplicate_flags.get((mode, sid, api_id), 0),
                 "Functional Match (0/1)": functional_match,
                 "Used in Ranking": "Yes" if mode in FUNCTIONAL_LABEL_RANKING_MODES else "No",
-                "Selected for Planner": "Yes" if selected_for_planner else "No",
-                "Planner Selection K": planner_k,
                 "Failure Flag": 0,
                 "Failure Stage": "",
                 "Failure Reason": "",
@@ -1066,6 +1029,7 @@ def evaluate_query(*, query_dir: Path, query_id: Optional[str], provider: str, m
     rows.sort(key=lambda r: (int(str(r["Sub Task"])) if str(r["Sub Task"]).isdigit() else 9999, MODE_ORDER.get(str(r["Mode"]), 999), int(r.get("Mode Rank") or 9999)))
     output_dir.mkdir(parents=True, exist_ok=True)
     out_xlsx = output_dir / f"query_{query_id}_candidate_api_rankings.xlsx"
+    annotate_rows(rows)
     write_candidate_api_rankings_excel(rows, out_xlsx)
     (output_dir / f"query_{query_id}_candidate_api_rankings_rows.json").write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
     (output_dir / f"query_{query_id}_candidate_api_rankings_summary.json").write_text(

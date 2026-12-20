@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
+from src.eval.planner_reporting import annotate_rows
 from src.eval.candidate_api_rankings_excel import enrich_functional_match_rows_with_anomaly_flags, write_candidate_api_rankings_excel
 from src.eval.audit_api_duplicates import collect_duplicate_audit_for_run
 from src.eval.audit_api_hallucinations import collect_hallucination_audit_for_run
@@ -76,6 +77,7 @@ def _backfill_single(run_path: Path, output_dir: Path | None) -> Path:
     )
 
     eval_dir.mkdir(parents=True, exist_ok=True)
+    annotate_rows(enriched_rows, run_dir)
     rows_path.write_text(json.dumps(enriched_rows, indent=2, ensure_ascii=False), encoding="utf-8")
     out_path = eval_dir / f"query_{query_id}_candidate_api_rankings.xlsx"
     write_candidate_api_rankings_excel(

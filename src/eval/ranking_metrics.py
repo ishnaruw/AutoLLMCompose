@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -10,10 +10,11 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from src.eval.planner_reporting import FALLBACK_K, evaluation_depth, reconcile
+
 MODE_ORDER = ["no_qos", "qos_pure_llm", "qos_topsis", "qos_hybrid"]
 METRIC_NAMES = ["spearman", "average_overlap", "rbo", "jaccard"]
 DEFAULT_RBO_P = 0.9
-FALLBACK_K = 5
 STRICT_SELECTED_MODES = "strict_selected_modes"
 STRICT_ALL_MODES = "strict_all_modes"  # Backward-compatible alias.
 PAIRWISE_AVAILABLE = "pairwise_available"  # Internal/debug only.
@@ -92,6 +93,10 @@ CANONICAL_COLUMNS = {
         "relevant",
         "label",
     },
+    "evaluation_k": {"evaluation k"},
+    "in_evaluation_top_k": {"in evaluation top k"},
+    "in_primary_plan": {"in primary plan"},
+    "passed_to_planner": {"passed to planner"},
     "planner_selection_k": {
         "planner selection k",
         "planner_selection_k",
@@ -211,6 +216,7 @@ class RankingCase:
     top_lists: Dict[str, List[str]]
     valid_modes: List[str]
     selected_modes: List[str]
+    mode_ranks: Dict[str, List[float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -226,6 +232,8 @@ class EvaluationBundle:
     loaded_report_paths: List[str]
     inclusion_policy: str
     selected_modes: List[str]
+    planner_audit: pd.DataFrame = field(default_factory=pd.DataFrame)
+    rbo_p: float = DEFAULT_RBO_P
 
 
 def _normalize_name(name: Any) -> str:
@@ -298,23 +306,6 @@ def _parse_binary(value: Any, default: int = 0) -> int:
         return 1 if float(text) == 1.0 else 0
     except ValueError:
         return default
-
-
-def _parse_optional_binary(value: Any) -> float:
-    if pd.isna(value):
-        return np.nan
-    text = str(value).strip().lower()
-    if text in TRUE_VALUES:
-        return 1.0
-    if text in FALSE_VALUES:
-        return 0.0
-    try:
-        numeric = float(text)
-    except ValueError:
-        return np.nan
-    if numeric in (0.0, 1.0):
-        return numeric
-    return np.nan
 
 
 def _infer_query_id(path: Path) -> str:
@@ -400,13 +391,14 @@ def _sheet_score(report_path: Path, sheet_name: str) -> Tuple[int, pd.DataFrame]
 
 
 def _read_ranked_sheet(report_path: Path) -> Tuple[pd.DataFrame, str]:
-    excel = pd.ExcelFile(report_path)
-    if not excel.sheet_names:
+    with pd.ExcelFile(report_path) as excel:
+        sheets = excel.sheet_names
+    if not sheets:
         raise ValueError("workbook has no sheets")
 
     scored = [
         (_sheet_score(report_path, sheet), sheet)
-        for sheet in excel.sheet_names
+        for sheet in sheets
     ]
     scored.sort(key=lambda item: item[0][0], reverse=True)
     best_score, best_sheet = scored[0]
@@ -417,7 +409,7 @@ def _read_ranked_sheet(report_path: Path) -> Tuple[pd.DataFrame, str]:
     return normalize_columns(df), best_sheet
 
 
-def load_report_rows(report_path: str | Path, run_dir: str | Path | None = None) -> pd.DataFrame:
+def load_report_rows(report_path: str | Path, run_dir: str | Path | None = None, *, audit=None) -> pd.DataFrame:
     """Load and normalize one completed AutoLLMCompose ranking/functional match Excel report."""
     path = Path(report_path).expanduser()
     df, sheet_name = _read_ranked_sheet(path)
@@ -445,9 +437,6 @@ def load_report_rows(report_path: str | Path, run_dir: str | Path | None = None)
     if "planner_selection_k" in out.columns:
         out["planner_selection_k"] = pd.to_numeric(out["planner_selection_k"], errors="coerce")
 
-    if "selected_for_planner" in out.columns:
-        out["selected_for_planner"] = out["selected_for_planner"].map(_parse_optional_binary)
-
     if "failure_flag" in out.columns:
         out["failure_flag"] = out["failure_flag"].map(_parse_binary).astype(int)
     else:
@@ -469,13 +458,20 @@ def load_report_rows(report_path: str | Path, run_dir: str | Path | None = None)
     excluded = out["exclude_from_ranking_eval"] == 1
     valid_api = out["api_id"].ne("") & out["api_id"].str.lower().ne("nan")
     not_precision = out["api_id"].str.lower().ne("precision")
-    out = out[excluded | out["mode_rank"].notna()]
-    out = out[excluded | valid_api]
-    out = out[excluded | not_precision]
-    return out.reset_index(drop=True)
+    out = out[excluded | not_precision].copy()
+    invalid = ~valid_api.loc[out.index] | ~np.isfinite(out.mode_rank) | (out.mode_rank <= 0)
+    out.loc[invalid & ~excluded, "exclude_from_ranking_eval"] = 1
+    if (invalid & ~excluded).any():
+        if "failure_reason" in out:
+            out["failure_reason"] = out.failure_reason.astype(object)
+        out.loc[invalid & ~excluded, "failure_reason"] = "missing API or invalid rank"
+    out, records = reconcile(out.reset_index(drop=True), Path(run_dir) if run_dir else _infer_run_dir(path))
+    if audit is not None:
+        audit.extend(records)
+    return out
 
 
-def load_parent_runs(parent_runs_dir: str | Path) -> Tuple[pd.DataFrame, List[str], List[str], List[str]]:
+def load_parent_runs(parent_runs_dir: str | Path, *, audit=None) -> Tuple[pd.DataFrame, List[str], List[str], List[str]]:
     warnings: List[str] = []
     frames: List[pd.DataFrame] = []
     loaded_report_paths: List[str] = []
@@ -494,7 +490,7 @@ def load_parent_runs(parent_runs_dir: str | Path) -> Tuple[pd.DataFrame, List[st
         report_errors: List[str] = []
         for report in reports:
             try:
-                rows = load_report_rows(report, run_dir=run_dir)
+                rows = load_report_rows(report, run_dir=run_dir, audit=audit)
             except Exception as exc:  # noqa: BLE001 - keep UI warnings user-readable.
                 report_errors.append(f"{report.name}: {exc}")
                 continue
@@ -527,13 +523,8 @@ def _ordered_unique(values: Iterable[Any]) -> List[str]:
     return out
 
 
-def _build_top_list(group: pd.DataFrame, k: int) -> List[str]:
-    ordered = group.sort_values(["mode_rank", "api_id"], kind="mergesort")
-    return [str(value).strip() for value in ordered["api_id"].tolist() if str(value).strip()][:k]
-
-
 def _build_ranked_list(group: pd.DataFrame) -> List[str]:
-    ordered = group.sort_values(["mode_rank", "api_id"], kind="mergesort")
+    ordered = group.sort_values("mode_rank", kind="stable")
     return [str(value).strip() for value in ordered["api_id"].tolist() if str(value).strip()]
 
 
@@ -550,18 +541,6 @@ def _planner_k_values(case_df: pd.DataFrame) -> List[int]:
         if numeric.is_integer():
             values.append(int(numeric))
     return sorted(set(values))
-
-
-def _selected_counts_by_mode(case_df: pd.DataFrame) -> Dict[str, int]:
-    if "selected_for_planner" not in case_df.columns:
-        return {}
-    selected = case_df[case_df["selected_for_planner"] == 1.0]
-    if selected.empty:
-        return {}
-    return {
-        mode: int(group["api_id"].nunique())
-        for mode, group in selected.groupby("mode")
-    }
 
 
 def _normalize_inclusion_policy(inclusion_policy: str | None) -> str:
@@ -601,31 +580,12 @@ def _failure_details(excluded_rows: pd.DataFrame) -> List[str]:
 
 
 def _evaluation_k(case_df: pd.DataFrame, case_name: str, warnings: List[str]) -> Tuple[int, bool, str]:
-    hybrid = case_df[case_df["mode"] == "qos_hybrid"]
-    if not hybrid.empty:
-        k = int((hybrid["functional_match_label"] == 1).sum())
-        if k > 0:
-            return k, False, "qos_hybrid functional matches"
-        warnings.append(
-            f"{case_name}: qos_hybrid Functional Match (0/1) count was 0; using fallback K={FALLBACK_K}."
-        )
-        return FALLBACK_K, True, "fallback"
-
-    planner_k = _planner_k_values(case_df)
-    positive_planner_k = [value for value in planner_k if value > 0]
-    if len(positive_planner_k) == 1:
-        k = positive_planner_k[0]
-        warnings.append(
-            f"{case_name}: qos_hybrid is unavailable; using report Planner Selection K={k} "
-            "for pairwise-available top-K metrics."
-        )
-        return k, False, "planner selection k"
-
-    warnings.append(
-        f"{case_name}: qos_hybrid is unavailable and no single Planner Selection K was available; "
-        f"using fallback K={FALLBACK_K}."
-    )
-    return FALLBACK_K, True, "fallback"
+    k, source = evaluation_depth(case_df)
+    if source == "fallback":
+        warnings.append(f"{case_name}: no usable positive match count. Using fallback K={k}.")
+    elif source.startswith("legacy"):
+        warnings.append(f"{case_name}: hybrid unavailable. Using legacy Planner Selection K={k}.")
+    return k, source == "fallback", source
 
 
 def collect_invalid_case_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -681,11 +641,18 @@ def build_ranking_cases(
     if df.empty:
         return cases, warnings
 
+    df = df.copy()
+    df["api_id"] = df.api_id.map(_display_id)
+    df["mode_rank"] = pd.to_numeric(df.mode_rank, errors="coerce")
+    if "exclude_from_ranking_eval" not in df:
+        df["exclude_from_ranking_eval"] = 0
+    df.loc[df.api_id.eq("") | ~np.isfinite(df.mode_rank) | (df.mode_rank <= 0), "exclude_from_ranking_eval"] = 1
     group_cols = ["run_dir", "report_path", "query_id", "subtask_id"]
     for (run_dir, report_path, query_id, subtask_id), case_df in df.groupby(group_cols, dropna=False):
         query_id = str(query_id)
         subtask_id = str(subtask_id)
         case_name = _format_case_name(query_id, subtask_id, str(run_dir))
+        k_rows = case_df[case_df.exclude_from_ranking_eval == 0]
         case_df = case_df[case_df["mode"].isin(selected)].copy()
         if case_df.empty:
             warnings.append(f"Skipped {case_name}: no rows for selected modes {', '.join(selected)}.")
@@ -724,7 +691,7 @@ def build_ranking_cases(
             warnings.append(f"Skipped {case_name}: fewer than two selected modes were available.")
             continue
 
-        k, fallback_used, k_source = _evaluation_k(eval_df, case_name, warnings)
+        k, fallback_used, k_source = _evaluation_k(k_rows, case_name, warnings)
 
         planner_k = _planner_k_values(eval_df)
         if len(planner_k) > 1 or (planner_k and planner_k[0] != k):
@@ -733,27 +700,19 @@ def build_ranking_cases(
                 f"ranking evaluation uses K from {k_source}."
             )
 
-        selected_counts = _selected_counts_by_mode(eval_df)
-        if selected_counts:
-            missing_selected = [mode for mode in present_modes if mode not in selected_counts]
-            differing_selected = {
-                mode: count
-                for mode, count in selected_counts.items()
-                if mode in present_modes and count != k
-            }
-            if missing_selected or differing_selected:
-                warnings.append(
-                    f"{case_name}: Selected for Planner counts do not match evaluation K={k}; "
-                    f"counts={selected_counts or {}}. Metrics still use top K by Mode Rank."
-                )
-
         ranked_lists: Dict[str, List[str]] = {}
         top_lists: Dict[str, List[str]] = {}
+        mode_ranks = {}
         too_short: List[str] = []
         anomaly_modes: List[str] = []
         for mode in present_modes:
             mode_rows = eval_df[eval_df["mode"] == mode]
+            mode_ranks[mode] = sorted(mode_rows.mode_rank.tolist())
             ranked_lists[mode] = _build_ranked_list(mode_rows)
+            if _has_duplicates(ranked_lists[mode]):
+                warnings.append(f"{case_name}: duplicate APIs in {mode}. Unsafe comparisons excluded.")
+            if mode_rows.mode_rank.duplicated().any():
+                warnings.append(f"{case_name}: tied ranks in {mode}. Using midranks and stable prefix order.")
             top_lists[mode] = ranked_lists[mode][:k]
             if len(top_lists[mode]) < k:
                 too_short.append(f"{mode} ({len(top_lists[mode])}/{k})")
@@ -797,6 +756,7 @@ def build_ranking_cases(
                 k=k,
                 k_fallback_used=fallback_used,
                 ranked_lists=ranked_lists,
+                mode_ranks=mode_ranks,
                 top_lists=top_lists,
                 valid_modes=present_modes,
                 selected_modes=present_modes if inclusion_policy == PAIRWISE_AVAILABLE else selected,
@@ -805,13 +765,18 @@ def build_ranking_cases(
 
     return cases, warnings
 
-def _metric_k(left: Sequence[str], right: Sequence[str], k: int | None) -> int:
-    return int(k if k is not None else max(len(left), len(right)))
+def _prefixes(left, right, k):
+    depth = min(len(left), len(right)) if k is None else k
+    if not isinstance(depth, (int, np.integer)) or depth <= 0:
+        raise ValueError("top-K comparisons require a positive common depth")
+    if not all(_top_k_prefix_is_safe(values, depth) for values in (left, right)):
+        raise ValueError("top-K metrics require K distinct, nonempty API IDs per prefix")
+    return [str(v).strip() for v in left[:depth]], [str(v).strip() for v in right[:depth]]
 
 
 def _clip(value: float, lower: float, upper: float) -> float:
     if np.isnan(value):
-        return lower
+        raise ValueError("undefined similarity")
     return float(min(max(value, lower), upper))
 
 
@@ -821,19 +786,16 @@ def _has_duplicates(values: Sequence[str]) -> bool:
 
 
 def _top_k_prefix_is_safe(values: Sequence[str], k: int) -> bool:
-    if k <= 0:
-        return True
-    cleaned = [str(value).strip() for value in values if str(value).strip()]
-    if len(cleaned) < k:
-        return False
-    top = cleaned[:k]
-    return len(top) == len(set(top))
+    top = [_display_id(v) for v in values[:k]]
+    return k > 0 and len(top) == k and all(top) and len(set(top)) == k
 
 
-def spearman_full(left: Sequence[str], right: Sequence[str]) -> float:
+def spearman_full(left: Sequence[str], right: Sequence[str], *, left_ranks=None, right_ranks=None) -> float:
     """Standard Spearman correlation over a complete shared candidate set."""
-    left_ranked = [str(value).strip() for value in left if str(value).strip()]
-    right_ranked = [str(value).strip() for value in right if str(value).strip()]
+    left_ranked = [_display_id(v) for v in left]
+    right_ranked = [_display_id(v) for v in right]
+    if not all(left_ranked) or not all(right_ranked):
+        raise ValueError("missing candidate ID")
     if _has_duplicates(left_ranked) or _has_duplicates(right_ranked):
         raise ValueError("standard Spearman requires duplicate-free rankings")
     left_set = set(left_ranked)
@@ -841,10 +803,16 @@ def spearman_full(left: Sequence[str], right: Sequence[str]) -> float:
     if left_set != right_set:
         raise ValueError("standard Spearman requires both rankings to contain the same candidates")
     if len(left_set) < 2:
-        return 1.0
+        raise ValueError("Spearman requires at least two candidates")
 
-    left_rank = {api: idx + 1 for idx, api in enumerate(left_ranked)}
-    right_rank = {api: idx + 1 for idx, api in enumerate(right_ranked)}
+    def positions(ids, ranks):
+        values = range(len(ids)) if ranks is None else ranks
+        if len(set(values)) < 2 or not np.isfinite(values).all():
+            raise ValueError("Spearman requires nonconstant finite ranks")
+        return dict(zip(ids, values, strict=True))
+
+    left_rank = positions(left_ranked, left_ranks)
+    right_rank = positions(right_ranked, right_ranks)
     universe = sorted(left_set)
     x = np.array([left_rank[api] for api in universe], dtype=float)
     y = np.array([right_rank[api] for api in universe], dtype=float)
@@ -861,14 +829,8 @@ def spearman_union(left: Sequence[str], right: Sequence[str], k: int | None = No
 
 
 def average_overlap(left: Sequence[str], right: Sequence[str], k: int | None = None) -> float:
-    k = _metric_k(left, right, k)
-    if k <= 0:
-        return 1.0
-
-    if not _top_k_prefix_is_safe(left, k) or not _top_k_prefix_is_safe(right, k):
-        raise ValueError("top-K metrics require each returned top-K prefix to contain K unique APIs")
-    left_top = [str(value).strip() for value in left if str(value).strip()][:k]
-    right_top = [str(value).strip() for value in right if str(value).strip()][:k]
+    left_top, right_top = _prefixes(left, right, k)
+    k = len(left_top)
     scores = []
     for depth in range(1, k + 1):
         overlap = len(set(left_top[:depth]) & set(right_top[:depth]))
@@ -877,9 +839,8 @@ def average_overlap(left: Sequence[str], right: Sequence[str], k: int | None = N
 
 
 def overlap_by_depth(left: Sequence[str], right: Sequence[str], k: int | None = None) -> pd.DataFrame:
-    k = _metric_k(left, right, k)
-    left_top = [str(value).strip() for value in left if str(value).strip()][:k]
-    right_top = [str(value).strip() for value in right if str(value).strip()][:k]
+    left_top, right_top = _prefixes(left, right, k)
+    k = len(left_top)
     rows: List[Dict[str, Any]] = []
     for depth in range(1, k + 1):
         overlap = len(set(left_top[:depth]) & set(right_top[:depth]))
@@ -903,14 +864,8 @@ def rbo_score(
     if not 0 < p < 1:
         raise ValueError("RBO p must be between 0 and 1.")
 
-    k = _metric_k(left, right, k)
-    if k <= 0:
-        return 1.0
-
-    if not _top_k_prefix_is_safe(left, k) or not _top_k_prefix_is_safe(right, k):
-        raise ValueError("top-K metrics require each returned top-K prefix to contain K unique APIs")
-    left_top = [str(value).strip() for value in left if str(value).strip()][:k]
-    right_top = [str(value).strip() for value in right if str(value).strip()][:k]
+    left_top, right_top = _prefixes(left, right, k)
+    k = len(left_top)
     weighted = 0.0
     last_agreement = 0.0
     for depth in range(1, k + 1):
@@ -920,14 +875,9 @@ def rbo_score(
 
 
 def jaccard_similarity(left: Sequence[str], right: Sequence[str], k: int | None = None) -> float:
-    k = _metric_k(left, right, k)
-    if not _top_k_prefix_is_safe(left, k) or not _top_k_prefix_is_safe(right, k):
-        raise ValueError("top-K metrics require each returned top-K prefix to contain K unique APIs")
-    left_set = set([str(value).strip() for value in left if str(value).strip()][:k])
-    right_set = set([str(value).strip() for value in right if str(value).strip()][:k])
+    a, b = _prefixes(left, right, k)
+    left_set, right_set = set(a), set(b)
     union = left_set | right_set
-    if not union:
-        return 1.0
     return _clip(len(left_set & right_set) / float(len(union)), 0.0, 1.0)
 
 
@@ -961,6 +911,8 @@ def _case_metric_is_usable(case: RankingCase, metric: str) -> bool:
             mode: [str(value).strip() for value in case.ranked_lists.get(mode, []) if str(value).strip()]
             for mode in selected
         }
+        if any(len(set(case.mode_ranks[m])) < 2 for m in selected if m in case.mode_ranks):
+            return False
         if any(len(values) < 2 or _has_duplicates(values) for values in ranked.values()):
             return False
         reference_set = set(ranked[selected[0]])
@@ -970,6 +922,8 @@ def _case_metric_is_usable(case: RankingCase, metric: str) -> bool:
 
 
 def compute_case_matrices(case: RankingCase, p: float = DEFAULT_RBO_P) -> Dict[str, pd.DataFrame]:
+    if not 0 < p < 1:
+        raise ValueError("RBO p must be between 0 and 1.")
     matrices: Dict[str, pd.DataFrame] = {}
     selected = case.selected_modes or case.valid_modes
     selected_set = set(selected)
@@ -991,7 +945,12 @@ def compute_case_matrices(case: RankingCase, p: float = DEFAULT_RBO_P) -> Dict[s
                     left_list = case.ranked_lists[left_mode] if metric == "spearman" else case.top_lists[left_mode]
                     right_list = case.ranked_lists[right_mode] if metric == "spearman" else case.top_lists[right_mode]
                     try:
-                        value = pairwise_metric(left_list, right_list, metric, case.k, p=p)
+                        if metric == "spearman":
+                            value = spearman_full(left_list, right_list,
+                                                  left_ranks=case.mode_ranks.get(left_mode),
+                                                  right_ranks=case.mode_ranks.get(right_mode))
+                        else:
+                            value = pairwise_metric(left_list, right_list, metric, case.k, p=p)
                     except ValueError:
                         value = np.nan
                 matrix.loc[left_mode, right_mode] = value
@@ -1002,9 +961,11 @@ def aggregate_matrices_with_counts(
     cases: Sequence[RankingCase],
     p: float = DEFAULT_RBO_P,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
+    if not 0 < p < 1:
+        raise ValueError("RBO p must be between 0 and 1.")
     if not cases:
         matrices = {
-            metric: pd.DataFrame(np.eye(len(MODE_ORDER)), index=MODE_ORDER, columns=MODE_ORDER)
+            metric: pd.DataFrame(np.nan, index=MODE_ORDER, columns=MODE_ORDER)
             for metric in METRIC_NAMES
         }
         counts = {
@@ -1237,7 +1198,8 @@ def evaluate_parent_runs(
 ) -> EvaluationBundle:
     inclusion_policy = _normalize_inclusion_policy(inclusion_policy)
     selected = _normalize_selected_modes(selected_modes)
-    raw_rows, load_warnings, discovered_run_dirs, loaded_report_paths = load_parent_runs(parent_runs_dir)
+    audit = []
+    raw_rows, load_warnings, discovered_run_dirs, loaded_report_paths = load_parent_runs(parent_runs_dir, audit=audit)
     cases, case_warnings = build_ranking_cases(raw_rows, inclusion_policy=inclusion_policy, selected_modes=selected)
     matrices, pairwise_counts = aggregate_matrices_with_counts(cases, p=p)
     invalid_cases = collect_invalid_case_rows(raw_rows)
@@ -1248,6 +1210,8 @@ def evaluate_parent_runs(
         pairwise_scores=matrices_to_pairwise_table(matrices, pairwise_counts),
         warnings=load_warnings + case_warnings,
         raw_rows=raw_rows,
+        planner_audit=pd.DataFrame(audit),
+        rbo_p=p,
         invalid_cases=invalid_cases,
         discovered_run_dirs=discovered_run_dirs,
         loaded_report_paths=loaded_report_paths,

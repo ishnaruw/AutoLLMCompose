@@ -179,10 +179,19 @@ Input requirements:
 - The selected workbook sheet must contain columns that can be normalized to:
   `query_id`, `mode`, `subtask_id`, `api_id`, `mode_rank`, and
   `functional_match_label`.
-- Optional columns such as `planner_selection_k`, `selected_for_planner`,
+- Optional columns such as `planner_selection_k`,
   `failure_flag`, `failure_stage`, `failure_reason`,
   `exclude_from_ranking_eval`, `is_hallucinated`, `is_duplicated`, and
   `ranking_anomaly` are preserved where available.
+
+The evaluator recomputes `in_evaluation_top_k` from mode rank. It reads
+`selected_for_planner` from the precheck pool and `passed_to_planner` from
+that pool only when a call is confirmed. A failed precheck records zero inputs
+and zero plan steps. A rejected planner response retains the inputs and records
+zero accepted steps. `in_primary_plan` tracks accepted steps. Unknown evidence
+stays blank. Legacy workbook selection flags are ignored.
+See `planner_reconciliation.csv` for IDs, `planner_summary.csv` for counts and
+`planner_pairwise.csv` for cross-strategy agreement on primary-plan API sets.
 
 Metric definitions implemented by the script:
 
@@ -195,7 +204,7 @@ Metric definitions implemented by the script:
 
 Top-K selection:
 
-- For each query/subtask case, K is the number of functional matches in
+- For each query/subtask case, K is the number of distinct functionally matched APIs in
   `qos_hybrid` when available and positive.
 - If `qos_hybrid` is unavailable, the script uses a single positive
   `planner_selection_k` when present.
@@ -443,8 +452,7 @@ warnings were included in the generated conclusions.
 - `consolidate_composition_results.py`: builds official composition summary
   CSVs from per-query evaluation rows.
 - `run_ranking_eval.py`: command-line entry point for ranking agreement metrics.
-- `ranking_metrics.py`: reusable ranking metric implementation and report
-  normalization logic.
+- `ranking_metrics.py`: compatibility imports from `src/eval/ranking_metrics.py`.
 - `generate_weight_sensitivity_tables.py`: builds weight-sensitivity and
   candidate-risk tables from summary and ranking outputs.
 - `generate_research_figures.py`: orchestrates all supported figure-generation

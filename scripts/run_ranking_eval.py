@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import sys
@@ -15,9 +14,9 @@ from ranking_metrics import (  # noqa: E402
     DEFAULT_RBO_P,
     DEFAULT_INCLUSION_POLICY,
     MODE_ORDER,
-    cases_to_frame,
     evaluate_parent_runs,
 )
+from src.eval.run_ranking_eval import _write_outputs  # noqa: E402
 
 
 def _resolve_existing_path(path: Path, cwd: Path) -> Path:
@@ -34,40 +33,6 @@ def _evaluation_path(path: Path) -> Path:
         return path.relative_to(PROJECT_ROOT)
     except ValueError:
         return path
-
-
-def _write_outputs(bundle, output_dir: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    for metric, matrix in bundle.matrices.items():
-        matrix.to_csv(output_dir / f"{metric}_matrix.csv")
-    for metric, matrix in bundle.pairwise_counts.items():
-        matrix.to_csv(output_dir / f"{metric}_included_counts.csv")
-
-    bundle.pairwise_scores.to_csv(output_dir / "pairwise_scores.csv", index=False)
-    cases_to_frame(bundle.cases).to_csv(output_dir / "included_cases.csv", index=False)
-    bundle.invalid_cases.to_csv(output_dir / "invalid_cases.csv", index=False)
-    bundle.raw_rows.to_csv(output_dir / "loaded_rows.csv", index=False)
-    (output_dir / "warnings.json").write_text(
-        json.dumps(bundle.warnings, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    (output_dir / "summary.json").write_text(
-        json.dumps(
-            {
-                "inclusion_policy": bundle.inclusion_policy,
-                "selected_modes": bundle.selected_modes,
-                "included_cases": len(bundle.cases),
-                "invalid_mode_subtask_cases": len(bundle.invalid_cases),
-                "discovered_run_dirs": len(bundle.discovered_run_dirs),
-                "loaded_reports": bundle.loaded_report_paths,
-                "warnings": len(bundle.warnings),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
 
 
 def main() -> None:

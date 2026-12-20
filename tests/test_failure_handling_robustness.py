@@ -4,6 +4,7 @@ from dataclasses import replace
 from src.agents.planner import _repair_planner_payload
 from src.agents.ranker import _exception_reason, _failure_metadata
 from src.core.retry import classify_retryable_error
+from src.eval.planner_reporting import annotate_rows
 import src.driver.run_autogen_pipeline as pipeline
 from src.driver.run_autogen_pipeline import (
     PlannerPrecheckFailure,
@@ -122,6 +123,7 @@ def test_planner_precheck_skips_mode_when_selected_empty_due_to_ranking_failure(
         raise AssertionError("planner LLM should not be called")
 
     ranked_full = {
+        "1": [{"api_id": "news", "mode_rank": 1}],
         "3": [
             {
                 "api_id": "",
@@ -135,9 +137,9 @@ def test_planner_precheck_skips_mode_when_selected_empty_due_to_ranking_failure(
     try:
         _deterministic_select_and_plan(
             "qos_pure_llm",
-            [{"id": 3, "description": "send the digest by SMS"}],
+            [{"id": 1, "description": "find news"}, {"id": 3, "description": "send the digest by SMS"}],
             ranked_full,
-            {"3": 1},
+            {"1": 1, "3": 1},
             fail_if_called,
             "Build a news SMS digest.",
             tmp_path,
@@ -155,6 +157,13 @@ def test_planner_precheck_skips_mode_when_selected_empty_due_to_ranking_failure(
     assert payload["planner_called"] is False
     assert (tmp_path / "qos_pure_llm" / "planner_error.txt").exists()
     assert (tmp_path / "qos_pure_llm" / "planner_failure.json").exists()
+    rows = [{"Mode": "qos_pure_llm", "Sub Task": "1", "Selected_API": "news", "Mode Rank": 1}]
+    audit = annotate_rows(rows, tmp_path)[0]
+    assert audit["planner_called"] is False
+    assert audit["selected_ids"] == ["news"]
+    assert audit["passed_ids"] == audit["planned_ids"] == []
+    assert rows[0]["Selected for Planner"] == "Yes"
+    assert rows[0]["Passed to Planner"] == rows[0]["In Primary Plan"] == "No"
 
 
 def _prompt_file(tmp_path):

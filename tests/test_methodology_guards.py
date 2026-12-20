@@ -321,5 +321,17 @@ def test_fixed_one_planner_retries_when_selected_apis_are_swapped_by_subtask(tmp
     assert "fixed_one mode received exactly one selected API per subtask" in prompts[1]
     assert [step["api_id"] for step in result["planner"]["primary_plan"]["steps"]] == ["api_a", "api_b"]
 
+    # The reporting join must see the repaired subtask mapping on disk.
+    from src.eval.planner_reporting import annotate_rows
+
+    rows = [
+        {"Query_ID": "q01", "Mode": "qos_pure_llm", "Sub Task": sid, "Mode Rank": 1, "Selected_API": api}
+        for sid, api in [("1", "api_a"), ("2", "api_b")]
+    ]
+    audit = annotate_rows(rows, tmp_path)
+    assert [(entry["passed_ids"], entry["planned_ids"]) for entry in audit] == [
+        (["api_a"], ["api_a"]), (["api_b"], ["api_b"])
+    ]
+
     warning_event = json.loads((tmp_path / "warnings.log").read_text(encoding="utf-8").strip())
     assert warning_event["event_type"] == "planner_fixed_selection_retry"

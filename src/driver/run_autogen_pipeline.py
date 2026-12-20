@@ -33,6 +33,7 @@ from src.core.run_logging import (
     log_warning_event,
 )
 from src.core.retry import call_with_backoff
+from src.eval.planner_reporting import finalize_reports
 from src.eval.topsis_eval import _extract_qos, _run_topsis_pydecision
 from src.llm.autogen_gateway import call_autogen_gateway
 from src.llm.backends import (
@@ -3352,6 +3353,13 @@ def run_autogen_once(user_goal: str, provider: str | None = None, model: str | N
                         }
                     )
                     log_line(f"[{run_label}] mode={mode} planner failed: {exc}")
+            if eval_out is not None:
+                try:
+                    finalize_reports(out_dir, evaluation_outputs["candidate_api_rankings_rows_json"], eval_out)
+                except Exception as exc:
+                    log_line(f"[{run_label}] planner report reconciliation failed: {exc}")
+                    if run_status == "completed":
+                        run_status = "completed_with_warnings"
             planner_selection_k_summary = _planner_selection_k_summary(query_id, subtasks, planner_selection_k_by_mode_subtask)
             _write_json(planner_selection_k_summary_path, planner_selection_k_summary)
             _merge_json_file(
