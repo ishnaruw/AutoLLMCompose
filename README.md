@@ -183,7 +183,12 @@ no fallback was attempted and the live q01 smoke test did not run. The successfu
 q01 replay used saved responses and mocked retrieval. Live operation remains
 unverified.
 
-For one explicit connectivity request, choose a fresh output directory.
+The offline SDK tests in `tests/test_openrouter_backend.py` verify the free-only
+request settings, disabled fallback and usage logging with mocked responses.
+The single recorded live inference request returned HTTP 404 without token
+or cost data. Live q01 execution remains unverified.
+
+Only with explicit authorization for a live connectivity request, choose a fresh output directory.
 
 ```bash
 .venv/bin/python -m smoke.openrouter_check --output results/logs/openrouter_check_01

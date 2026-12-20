@@ -16,6 +16,7 @@ def route(monkeypatch, tmp_path):
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("OPENROUTER_MODEL", "paid-model")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://unexpected.invalid")
+    monkeypatch.setattr(retry.random, "uniform", lambda low, high: (low + high) / 2)
     responses = []
     requests = []
 
@@ -88,7 +89,7 @@ def test_transient_failures_retry_same_route(route, status, monkeypatch, tmp_pat
         retry.call_with_backoff(lambda: backend.chat_json("system", "task"), max_retries=1) == '{"ok":true}'
     )
     sleep.assert_called_once()
-    assert 3 <= sleep.call_args.args[0] <= 3.75
+    sleep.assert_called_once_with(3.375)
     assert len(requests) == 2 and requests[0] == requests[1]
     log = (tmp_path / "openrouter_calls.jsonl").read_text()
     assert len(log.splitlines()) == 2 and "fixture-secret" not in log
