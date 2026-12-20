@@ -79,13 +79,31 @@ def test_live_demo_query_enriches_retrieval_and_ranking_rows(demo_run) -> None:
     assert bundle["query_domain"] == "News summarization and SMS briefing"
 
 
-@pytest.mark.parametrize("called", [False, True])
+@pytest.mark.parametrize("called", [False, True, None])
 def test_failed_planner_has_no_inferred_workflow(demo_run, called):
     folder = demo_run / "q07_20260101T000000" / "no_qos"
     (folder / "planner_failure.json").write_text(json.dumps({"planner_called": called}))
     bundle = loader.load_live_demo_query(str(demo_run), "q07")
     assert bundle["selected_paths"]["no_qos"] == []
     assert bundle["selected_paths"]["qos_pure_llm"]
+    assert next(r for r in bundle["ranking_rows"] if r["mode"] == "no_qos")["selected_for_planner"] == "Yes"
+
+
+@pytest.mark.parametrize("pool, expected", [
+    ([{"api_id": "newscatcher_v1_aggregation"}], "Yes"), ([], "No"), (None, "Unknown"),
+])
+def test_selected_pool_without_plan_is_not_a_workflow(demo_run, pool, expected):
+    folder = demo_run / "q07_20260101T000000" / "no_qos"
+    (folder / "4_planner.json").unlink()
+    path = folder / "3_selected_s1.json"
+    if pool is None:
+        path.unlink()
+    else:
+        path.write_text(json.dumps(pool))
+    bundle = loader.load_live_demo_query(str(demo_run), "q07")
+    assert bundle["selected_paths"]["no_qos"] == []
+    row = next(r for r in bundle["ranking_rows"] if r["mode"] == "no_qos")
+    assert row["selected_for_planner"] == expected
 
 
 def test_official_query_aggregate_averages_scores_across_loaded_queries(tmp_path: Path) -> None:

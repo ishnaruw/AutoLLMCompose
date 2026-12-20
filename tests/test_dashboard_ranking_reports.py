@@ -83,3 +83,33 @@ def test_failed_workflow_export_keeps_pool_inputs_and_plan_separate(tmp_path):
         assert json.loads(detail.at["no_qos", "passed_ids"]) == []
         assert json.loads(detail.at["qos_hybrid", "passed_ids"]) == ["a", "b"]
         assert json.loads(detail.at["qos_hybrid", "planned_ids"]) == []
+
+    # Old exports called every selected pool "passed", even on precheck failure.
+    path = export / "planner_reconciliation.csv"
+    legacy = pd.read_csv(path)
+    legacy["passed_ids"] = legacy.selected_ids
+    legacy["passed_count"] = legacy.selected_count
+    legacy.drop(columns=["selected_ids", "selected_count", "planner_called"]).to_csv(path, index=False)
+    reloaded = load_saved_reports(export, tuple(modes))
+    audit = reloaded.planner_audit
+    assert audit.planner_called.isna().all()
+    assert audit.passed_ids.isna().all() and audit.passed_count.isna().all()
+    assert audit.selected_count.tolist() == [2, 2]
+    summary, _, _ = planner_view(reloaded, modes, ["q01"], ["1"], export)
+    assert summary.known_inputs.tolist() == [0, 0]
+    assert summary.passed.isna().all()
+
+
+def test_demo_heatmap_uses_midranks_and_omits_undefined_comparisons():
+    from src.ui.live_demo_deep_dive import _pairwise_matrix
+
+    lists = {
+        "no_qos": pd.DataFrame(dict(api_id=list("abc"), mode_rank=[1, 1, 3])),
+        "qos_hybrid": pd.DataFrame(dict(api_id=list("abc"), mode_rank=[1, 2, 3])),
+        "qos_topsis": pd.DataFrame(dict(api_id=list("ab"), mode_rank=[1, 2])),
+    }
+    rho = _pairwise_matrix(lists, "spearman", 3)
+    assert rho.iloc[0, 1] == pytest.approx(0.75 ** 0.5)
+    assert pd.isna(rho.iloc[0, 2])
+    assert pd.isna(_pairwise_matrix(lists, "jaccard", 3).iloc[0, 2])
+    assert _pairwise_matrix(lists, "jaccard", 2).iloc[0, 2] == 1

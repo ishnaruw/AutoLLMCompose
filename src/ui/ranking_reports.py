@@ -23,6 +23,7 @@ def load_saved_reports(directory: Path, modes: tuple[str, ...]) -> EvaluationBun
     rows = pd.read_csv(directory / "loaded_rows.csv", dtype={**ids, "api_id": str})
     audit = pd.read_csv(directory / "planner_reconciliation.csv", dtype=ids, keep_default_na=False)
     legacy = "selected_ids" not in audit
+    audit.attrs["legacy"] = legacy
     if legacy:
         # Older exports named the precheck pool "passed", even for skipped calls.
         audit["selected_ids"] = audit.passed_ids
@@ -37,9 +38,10 @@ def load_saved_reports(directory: Path, modes: tuple[str, ...]) -> EvaluationBun
     ):
         audit[column] = audit[column].map(json.loads)
     if legacy:
-        known = audit.planned_ids.notna()
+        # A nonempty accepted plan confirms invocation for the entire mode.
+        known = audit.planned_ids.map(bool).groupby([audit.run_dir, audit["mode"]]).transform("any")
         audit["planner_called"] = known.where(known)
-        for col in ("passed_ids", "passed_count", "passed_outside_prefix", "passed_unranked"):
+        for col in ("passed_ids", "passed_count", "passed_outside_prefix", "passed_unranked", "planned_not_passed"):
             audit.loc[~known, col] = None
     for column in ("selected_count", "passed_count", "planned_count"):
         audit[column] = pd.to_numeric(audit[column], errors="coerce")
@@ -79,7 +81,7 @@ def planner_view(bundle, modes, queries, subtasks, directory=None):
     ]
     if filtered.empty:
         return None
-    if (directory is not None and "passed_to_planner" in bundle.raw_rows
+    if (directory is not None and not audit.attrs.get("legacy") and "passed_to_planner" in bundle.raw_rows
             and len(filtered) == len(audit) and list(modes) == bundle.selected_modes):
         return (
             pd.read_csv(directory / "planner_summary.csv"),

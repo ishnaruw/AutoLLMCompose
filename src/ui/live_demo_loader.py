@@ -11,6 +11,7 @@ try:
 except Exception:  # pragma: no cover - keeps loader importable outside Streamlit.
     st = None
 
+from src.eval.ranking_metrics import _parse_binary
 from src.ui import live_demo_catalog as catalog
 
 
@@ -634,6 +635,7 @@ def _retriever_file_lookup(query_dir: Path) -> dict[tuple[str, str], dict[str, A
 def _selected_file_lookup(
     query_dir: Path,
     mode: str,
+    pools: dict[tuple[str, str], set[str]],
     *,
     catalog_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
@@ -645,6 +647,9 @@ def _selected_file_lookup(
         payload, error = _read_json(path)
         if error is not None:
             continue
+        file_sid = _subtask_id(path.stem.removeprefix("3_selected_s"))
+        if payload == []:
+            pools[mode, file_sid] = set()
         for row in _rows_from_payload(payload):
             subtask_id = _subtask_id(row.get("subtask_id") or row.get("Subtask_ID") or query_id_from_name(path.stem) or "")
             if not subtask_id:
@@ -653,6 +658,7 @@ def _selected_file_lookup(
             api_id = str(row.get("api_id") or row.get("API_ID") or "").strip()
             if not subtask_id or not api_id:
                 continue
+            pools.setdefault((mode, subtask_id), set()).add(api_id)
             service = row.get("service")
             qos = _qos_from_service(service)
             fields = _source_api_fields(
@@ -708,13 +714,6 @@ def _extract_planner_steps(payload: Any) -> list[dict[str, Any]]:
     return [step for step in normalized if step.get("api_id")]
 
 
-def _fallback_steps_from_selected_files(selected_lookup: dict[tuple[str, str], dict[str, Any]]) -> list[dict[str, Any]]:
-    steps = []
-    for idx, ((subtask_id, api_id), _) in enumerate(sorted(selected_lookup.items(), key=lambda item: query_sort_key("q" + item[0][0])), start=1):
-        steps.append({"step": idx, "subtask_id": subtask_id, "api_id": api_id, "action": "", "why": ""})
-    return steps
-
-
 def _enrich_selected_step(
     step: dict[str, Any],
     *,
@@ -754,13 +753,18 @@ def _normalize_ranking_rows(
     row_lookup: dict[tuple[str, str], dict[str, Any]],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    invalid_modes = set()
     for row in candidate_rows:
         mode = str(_first_present(row, ["Mode", "mode"]) or "")
         subtask_id = _subtask_id(_first_present(row, ["Sub Task", "Subtask_ID", "subtask_id", "Subtask ID"]))
         api_id = str(_first_present(row, ["Selected_API", "API_ID", "api_id", "API ID"]) or "").strip()
+        if (not api_id or _parse_binary(_first_present(row, ["Exclude From Ranking Eval", "exclude_from_ranking_eval"]))
+                or _parse_binary(_first_present(row, ["Failure Flag", "failure_flag"]))):
+            invalid_modes.add((mode, subtask_id))
         if not mode or not subtask_id or not api_id:
             continue
         info = row_lookup.get((subtask_id, api_id), {})
+        pool = selected_by_mode_subtask.get((mode, subtask_id))
         rows.append(
             {
                 "query_id": _first_present(row, ["Query_ID", "query_id"]),
@@ -774,7 +778,7 @@ def _normalize_ranking_rows(
                 "functional_match": _functional_match(_first_present(row, ["Functional Match (0/1)", "Functional_Match"]))
                 if _first_present(row, ["Functional Match (0/1)", "Functional_Match"]) is not None
                 else info.get("functional_match"),
-                "selected_for_planner": "Yes" if api_id in selected_by_mode_subtask.get((mode, subtask_id), set()) else "No",
+                "selected_for_planner": "Unknown" if pool is None else ("Yes" if api_id in pool else "No"),
                 "qos_rt_s": _first_present(row, ["QoS_RT_s", "rt_s"]) or info.get("qos_rt_s"),
                 "qos_tp_kbps": _first_present(row, ["QoS_TP_kbps", "tp_kbps"]) or info.get("qos_tp_kbps"),
                 "qos_availability": _first_present(row, ["QoS Availability", "availability"]) or info.get("qos_availability"),
@@ -784,6 +788,8 @@ def _normalize_ranking_rows(
                 "metadata_source_file": info.get("metadata_source_file"),
             }
         )
+    for item in rows:
+        item["excluded"] = (item["mode"], item["subtask_id"]) in invalid_modes
     return sorted(rows, key=lambda row: (mode_sort_key(str(row["mode"])), int(str(row["subtask_id"]).isdigit() and row["subtask_id"] or 999), float(row["mode_rank"] or 9999)))
 
 
@@ -911,15 +917,17 @@ def load_live_demo_query(run_dir_text: str, query_id: str) -> dict[str, Any]:
     planner_sources: dict[str, str] = {}
     selected_by_mode_subtask: dict[tuple[str, str], set[str]] = {}
     for mode in modes:
-        selected_lookup = _selected_file_lookup(query_dir, mode, catalog_by_id=catalog_by_id)
+        selected_lookup = _selected_file_lookup(
+            query_dir, mode, selected_by_mode_subtask, catalog_by_id=catalog_by_id
+        )
         failure_path = query_dir / mode / "planner_failure.json"
-        if failure_path.is_file():
+        if failure_path.exists() or (query_dir / mode / "planner_error.txt").exists():
             failure, _ = _read_json(failure_path)
-            if isinstance(failure, dict) and isinstance(failure.get("planner_called"), bool):
-                selected_paths[mode] = []
-                status = "failed validation" if failure["planner_called"] else "was not called"
-                warnings.append(f"{mode}: planner {status}. No accepted workflow.")
-                continue
+            called = failure.get("planner_called") if isinstance(failure, dict) else None
+            status = "failed" if called is True else "was not called" if called is False else "status unknown"
+            warnings.append(f"{mode}: planner {status}. No accepted workflow.")
+            selected_paths[mode] = []
+            continue
         planner_path = query_dir / mode / "4_planner.json"
         planner_payload, planner_error = _read_json(planner_path)
         if planner_error:
@@ -930,8 +938,7 @@ def load_live_demo_query(run_dir_text: str, query_id: str) -> dict[str, Any]:
             planner_sources[mode] = str(planner_path)
         steps = _extract_planner_steps(planner_payload)
         if not steps and selected_lookup:
-            steps = _fallback_steps_from_selected_files(selected_lookup)
-            warnings.append(f"{mode}: planner steps unavailable; selected path was inferred from 3_selected_s*.json artifacts.")
+            warnings.append(f"{mode}: selected APIs exist but no workflow steps are available.")
         enriched_steps = [
             _enrich_selected_step(
                 step,
@@ -942,8 +949,6 @@ def load_live_demo_query(run_dir_text: str, query_id: str) -> dict[str, Any]:
             for step in steps
         ]
         selected_paths[mode] = sorted(enriched_steps, key=lambda row: float(row.get("step") or 999))
-        for step in enriched_steps:
-            selected_by_mode_subtask.setdefault((mode, str(step.get("subtask_id") or "")), set()).add(str(step.get("api_id") or ""))
 
     ranking_rows = _normalize_ranking_rows(candidate_rows, selected_by_mode_subtask, row_lookup)
     retrieval_snapshot_rows = _normalize_retrieval_rows(retrieval_rows, row_lookup, selected_by_mode_subtask)

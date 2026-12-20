@@ -19,6 +19,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from src.eval.ranking_metrics import jaccard_similarity, spearman_full
 from src.ui import live_demo_catalog as catalog
 from src.ui import live_demo_loader as loader
 
@@ -478,16 +479,6 @@ def _render_sidebar(
     }
 
 
-def _selected_modes_for_api(paths: dict[str, list[dict[str, Any]]], subtask_id: str, api_id: str) -> list[str]:
-    modes = []
-    for mode in loader.MODE_ORDER:
-        for row in paths.get(mode, []):
-            if str(row.get("subtask_id") or "") == str(subtask_id) and str(row.get("api_id") or "") == str(api_id):
-                modes.append(loader.mode_label(mode))
-                break
-    return modes
-
-
 def _subtask_descriptions(bundle: dict[str, Any]) -> dict[str, str]:
     return {str(row.get("subtask_id") or ""): str(row.get("description") or "") for row in bundle.get("subtasks") or []}
 
@@ -664,14 +655,14 @@ def _mode_rank_rows(ranking_df: pd.DataFrame, subtask_id: str, api_id: str) -> p
     for mode in loader.MODE_ORDER:
         mode_rows = subset[subset["mode"].astype(str) == mode]
         if mode_rows.empty:
-            rows.append({"Mode": loader.mode_label(mode), "mode_rank": None, "selected_by_planner": "No"})
+            rows.append({"Mode": loader.mode_label(mode), "mode_rank": None, "selected_for_planner": "Unknown"})
             continue
         item = mode_rows.iloc[0]
         rows.append(
             {
                 "Mode": loader.mode_label(mode),
                 "mode_rank": item.get("mode_rank"),
-                "selected_by_planner": item.get("selected_for_planner") or "No",
+                "selected_for_planner": item.get("selected_for_planner") or "Unknown",
             }
         )
     return pd.DataFrame(rows)
@@ -1206,7 +1197,7 @@ def _candidate_rank_rows(
             "api_id": api_id,
             RANK_COLUMNS["rag"]: base.get("retrieved_rank"),
             "functional_match": base.get("functional_match"),
-            "selected_by_modes": ", ".join(_selected_modes_for_api(paths, subtask_id, api_id)) or base.get("selected_by_modes", ""),
+            "selected_by_modes": base.get("selected_by_modes", ""),
         }
         for mode in loader.MODE_ORDER:
             mode_rows = focused_ranking[
@@ -1293,56 +1284,38 @@ def _render_slopegraph(rank_rows: pd.DataFrame, selected_modes: list[str]) -> No
     st.caption("The slopegraph compares RAG rank to mode-specific rank for selected or top candidates.")
 
 
-def _ranked_list(ranking_df: pd.DataFrame, subtask_id: str, mode: str) -> list[str]:
-    if ranking_df.empty:
-        return []
-    rows = ranking_df[
-        (ranking_df["subtask_id"].astype(str) == str(subtask_id)) & (ranking_df["mode"].astype(str) == mode)
-    ].sort_values("mode_rank")
-    return rows["api_id"].astype(str).tolist()
-
-
-def _spearman_lists(left: list[str], right: list[str]) -> float | None:
-    if not left or not right:
-        return None
-    union = list(dict.fromkeys(left + right))
-    if len(union) < 2:
-        return 1.0
-    missing_rank = len(union) + 1
-    left_ranks = {api_id: rank for rank, api_id in enumerate(left, start=1)}
-    right_ranks = {api_id: rank for rank, api_id in enumerate(right, start=1)}
-    left_series = pd.Series([left_ranks.get(api_id, missing_rank) for api_id in union])
-    right_series = pd.Series([right_ranks.get(api_id, missing_rank) for api_id in union])
-    value = left_series.corr(right_series, method="spearman")
-    return None if pd.isna(value) else float(value)
-
-
-def _jaccard_at_k(left: list[str], right: list[str], k: int) -> float | None:
-    left_set = set(left[:k])
-    right_set = set(right[:k])
-    union = left_set | right_set
-    if not union:
-        return None
-    return len(left_set & right_set) / len(union)
-
-
-def _pairwise_matrix(lists: dict[str, list[str]], metric: str, k: int) -> pd.DataFrame:
+def _pairwise_matrix(lists: dict[str, pd.DataFrame], metric: str, k: int) -> pd.DataFrame:
     labels = [loader.mode_label(mode) for mode in lists]
     matrix = pd.DataFrame(index=labels, columns=labels, dtype=float)
-    for left_mode, left_items in lists.items():
-        for right_mode, right_items in lists.items():
-            value = _spearman_lists(left_items, right_items) if metric == "spearman" else _jaccard_at_k(left_items, right_items, k)
+    for left_mode, left in lists.items():
+        for right_mode, right in lists.items():
+            try:
+                if metric == "spearman":
+                    value = spearman_full(
+                        left.api_id, right.api_id,
+                        left_ranks=left.mode_rank.tolist(), right_ranks=right.mode_rank.tolist(),
+                    )
+                else:
+                    value = jaccard_similarity(left.api_id.tolist(), right.api_id.tolist(), k)
+            except ValueError:
+                # Undefined comparisons stay blank, as in the aggregate export.
+                continue
             matrix.loc[loader.mode_label(left_mode), loader.mode_label(right_mode)] = value
     return matrix
 
 
 def _render_similarity_heatmap(ranking_df: pd.DataFrame, selected_modes: list[str], focused_subtask_id: str, top_k: int) -> None:
     st.markdown("**Pairwise Mode Similarity Heatmap**")
-    lists = {
-        mode: _ranked_list(ranking_df, focused_subtask_id, mode)
-        for mode in selected_modes
-        if mode in loader.MODE_ORDER and _ranked_list(ranking_df, focused_subtask_id, mode)
-    }
+    lists = {}
+    if not ranking_df.empty:
+        focused = ranking_df[ranking_df["subtask_id"].astype(str) == str(focused_subtask_id)].copy()
+        focused["mode_rank"] = pd.to_numeric(focused.mode_rank, errors="coerce")
+        for mode in selected_modes:
+            rows = focused[focused["mode"] == mode]
+            if rows.empty or rows.excluded.any() or not rows.mode_rank.gt(0).all():
+                continue
+            if mode in loader.MODE_ORDER:
+                lists[mode] = rows.sort_values("mode_rank", kind="stable")
     if len(lists) < 2:
         st.info("Pairwise mode similarity requires at least two visible modes with ranking rows.")
         return
@@ -1365,7 +1338,7 @@ def _render_similarity_heatmap(ranking_df: pd.DataFrame, selected_modes: list[st
             st.plotly_chart(fig, use_container_width=True)
             matrix_display = matrix.reset_index().rename(columns={"index": "Mode"})
             st.dataframe(_display_frame(matrix_display, exact=False), use_container_width=True, hide_index=True, height=180)
-    st.caption("Average Overlap@K and RBO are not shown on this page unless a project implementation is wired in; Spearman and Jaccard@K are computed locally.")
+    st.caption("Blank cells indicate undefined comparisons. Jaccard uses the displayed K. The aggregate report uses the evaluation K for each subtask.")
 
 
 def _render_ranking_difference(
