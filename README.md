@@ -450,10 +450,23 @@ Run the full offline regression suite, or just the ranking and dashboard checks.
 ```
 
 Use pytest so `tests/conftest.py` blocks Python network calls before test collection.
-No provider keys are required. The live checks under `smoke/` are separate commands.
+Pytest disables local dotenv loading. No provider keys are required. The live checks under `smoke/` are separate commands.
 Synthetic fixtures run without the ignored experiment folders. Historical replay
 checks require the local May 31 experiment and its ranking export. The five figure
 checks require the missing figure 5.5 and 5.6 generator scripts.
+
+To replay the optional historical comparisons, keep the original experiment
+under `results/logs/RUNS_MAY_31_NEW_5/fireworks_gpt-oss-120b/` with its
+`ranking_eval/` export and run the following command.
+
+```bash
+.venv/bin/python -m pytest -q -rs tests/test_saved_ranking_evaluation.py tests/test_dashboard_ranking_reports.py
+```
+
+Only with explicit permission for a paid Fireworks request, export
+`FIREWORKS_API_KEY` and set `FIREWORKS_MODEL` to the authorized model.
+Run `.venv/bin/python -m smoke.ranking_llm --allow-paid-call --model "$FIREWORKS_MODEL"`
+outside pytest. Live model responses may vary.
 
 For a quick syntax check:
 

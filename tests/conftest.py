@@ -24,6 +24,7 @@ def pytest_configure(config):
     patch = pytest.MonkeyPatch()
     config.add_cleanup(patch.undo)
     patch.setenv("HF_HUB_OFFLINE", "1")
+    patch.setenv("PYTHON_DOTENV_DISABLED", "1")
     for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "create_connection"):
         patch.setattr(socket, name, _offline)
     for name in ("connect", "connect_ex", "sendto", "sendmsg"):
