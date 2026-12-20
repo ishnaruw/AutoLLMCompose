@@ -912,6 +912,14 @@ def load_live_demo_query(run_dir_text: str, query_id: str) -> dict[str, Any]:
     selected_by_mode_subtask: dict[tuple[str, str], set[str]] = {}
     for mode in modes:
         selected_lookup = _selected_file_lookup(query_dir, mode, catalog_by_id=catalog_by_id)
+        failure_path = query_dir / mode / "planner_failure.json"
+        if failure_path.is_file():
+            failure, _ = _read_json(failure_path)
+            if isinstance(failure, dict) and isinstance(failure.get("planner_called"), bool):
+                selected_paths[mode] = []
+                status = "failed validation" if failure["planner_called"] else "was not called"
+                warnings.append(f"{mode}: planner {status}. No accepted workflow.")
+                continue
         planner_path = query_dir / mode / "4_planner.json"
         planner_payload, planner_error = _read_json(planner_path)
         if planner_error:

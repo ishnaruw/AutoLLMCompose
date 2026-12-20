@@ -217,10 +217,17 @@ The sidebar pages are:
 | Page | Use it for | Expected data |
 | --- | --- | --- |
 | `Live Demo Deep Dive` | Defense/demo walkthrough for one completed parent run, including query context, retrieval, ranking, planner outputs, and raw artifacts. | A model run folder such as `results/logs/<run_tag>/<provider_model>/` containing `qXX_*` query folders. |
-| `Ranking Evaluation` | Ranking-similarity and composition-workflow evaluation across completed query runs. | A parent runs directory containing one or more `qXX_*` folders with evaluation reports. |
+| `Ranking Evaluation` | Candidate ranking similarity, planner selections and composition workflows. | The saved `<run-folder>/ranking_eval/` export (item #24) or a parent directory of `qXX_*` runs. |
 | `Composition Visualizations` | Workflow graph, risk analysis, recommendation, mode comparison, and sequence diagrams for planned compositions. | Composition QoS evaluation rows and planner outputs under completed query run folders. |
 | `Run Experiments` | Launch new query runs from the browser and monitor stage progress, logs, and generated reports. | Provider credentials in `.env`, or a running LM Studio server, plus the committed catalog and FAISS index. |
 | `Completed Runs` | Browse existing or still-running query folders and inspect logs/artifacts. | Any directory under `results/logs/` that contains `qXX_*` query folders. |
+
+On **Ranking Evaluation**, the dashboard opens the saved item #24 reports from
+`results/logs/RUNS_MAY_31_NEW_5/fireworks_gpt-oss-120b/ranking_eval/` when available.
+**Ranking Similarity Evaluation** shows candidate metrics. **Planner Selections** shows
+the selected pool, actual planner inputs and accepted primary-plan steps. Both tabs use the
+query, mode and subtask filters. The composition tab reads the original run folders.
+Choose **Run folders** in the sidebar to evaluate another experiment.
 
 You can browse completed artifacts without an LLM key. Starting a new run from
 the `Run Experiments` page uses the same driver as the CLI and writes outputs

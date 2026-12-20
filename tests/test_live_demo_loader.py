@@ -79,6 +79,15 @@ def test_live_demo_query_enriches_retrieval_and_ranking_rows(demo_run) -> None:
     assert bundle["query_domain"] == "News summarization and SMS briefing"
 
 
+@pytest.mark.parametrize("called", [False, True])
+def test_failed_planner_has_no_inferred_workflow(demo_run, called):
+    folder = demo_run / "q07_20260101T000000" / "no_qos"
+    (folder / "planner_failure.json").write_text(json.dumps({"planner_called": called}))
+    bundle = loader.load_live_demo_query(str(demo_run), "q07")
+    assert bundle["selected_paths"]["no_qos"] == []
+    assert bundle["selected_paths"]["qos_pure_llm"]
+
+
 def test_official_query_aggregate_averages_scores_across_loaded_queries(tmp_path: Path) -> None:
     q01_eval = tmp_path / "q01_20260531T000001" / "evaluation"
     q02_eval = tmp_path / "q02_20260531T000002" / "evaluation"

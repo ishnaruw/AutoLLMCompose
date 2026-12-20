@@ -32,6 +32,7 @@ warnings.filterwarnings("ignore", message="coroutine 'expire_cache' was never aw
 from src.eval import ranking_metrics as _ranking_metrics  # noqa: E402
 from src.llm.backends import fireworks_model_options  # noqa: E402
 from src.ui import composition_visualization_helpers as viz  # noqa: E402
+from src.ui.ranking_reports import SAVED_REPORTS, load_saved_reports, planner_view
 from src.ui.live_demo_deep_dive import render_live_demo_deep_dive  # noqa: E402
 
 if not hasattr(_ranking_metrics, "build_ranking_eval_report_files"):
@@ -92,9 +93,8 @@ METRIC_HELP = {
 }
 
 K_HELP = (
-    "Top-K metrics use a shared K per query/subtask. K is derived from the qos_hybrid functional-match "
-    "count because qos_hybrid is the functional-refinement mode used to define the meaningful valid "
-    "selection depth. This keeps AO, RBO, and Jaccard comparisons at the same cutoff across all modes."
+    "Evaluation K counts distinct functional matches in qos_hybrid, with a fallback of 5. "
+    "It sets the comparison depth. Actual planner inputs and workflow choices appear under Planner Selections."
 )
 
 STAGE_LABELS = [
@@ -2916,16 +2916,117 @@ def render_composition_visualizations() -> None:
         )
 
 
+@st.cache_data(show_spinner=False)
+def _saved_bundle(directory: Path, modes: tuple[str, ...]):
+    return load_saved_reports(directory, modes)
+
+
+def _render_planner_selections(tables):
+    st.subheader("Planner Selections")
+    st.caption(
+        "Evaluation top-K counts candidate entries. Selected counts the pool before precheck. "
+        "Passed counts planner inputs. Planned counts accepted primary workflow steps. "
+        "Missing evidence is unknown."
+    )
+    if tables is None:
+        st.info("No planner records match these filters.")
+        return
+    summary, pairs, detail = tables
+    render_sticky_table(
+        summary.rename(
+            columns={
+                "top_k": "Evaluation top-K",
+                "selected": "Selected",
+                "passed": "Passed",
+                "planned": "Planned",
+                "known_pools": "Known pools",
+                "known_inputs": "Known inputs",
+                "known_plans": "Known plans",
+                "outside_prefix": "Outside top-K",
+                "unranked": "Unranked inputs",
+                "unpassed": "Planned outside inputs",
+            }
+        ),
+        sticky_columns=["mode"],
+        height=215,
+        key="planner_counts",
+    )
+    st.subheader("Primary Plan Agreement")
+    st.caption("Each pair compares the API ID sets for subtasks where both primary plans have steps.")
+    render_sticky_table(
+        pairs.round({"agreement": 4}).rename(
+            columns={
+                "same_plan_ids": "Same API sets",
+                "compared": "Subtasks compared",
+                "agreement": "Agreement",
+            }
+        ),
+        sticky_columns=["mode_a", "mode_b"],
+        height=290,
+        key="planner_pairs",
+    )
+    st.subheader("APIs by Query and Subtask")
+    ids = detail[
+        [
+            "query_id",
+            "subtask_id",
+            "mode",
+            "evaluation_k",
+            "planner_called",
+            "selected_ids",
+            "passed_ids",
+            "planned_ids",
+            "passed_outside_prefix",
+            "planned_not_passed",
+            "run_dir",
+        ]
+    ].copy()
+    for col in ("selected_ids", "passed_ids", "planned_ids", "passed_outside_prefix", "planned_not_passed"):
+        ids[col] = (
+            ids[col]
+            .map(json.loads)
+            .map(lambda values: "Unknown" if values is None else ", ".join(values) or "None")
+        )
+    ids["planner_called"] = ids["planner_called"].replace("", "Unknown").fillna("Unknown")
+    ids.rename(
+        columns={
+            "evaluation_k": "Evaluation K",
+            "planner_called": "Planner called",
+            "selected_ids": "Selected pool",
+            "passed_ids": "Passed to planner",
+            "planned_ids": "Used in primary plan",
+            "passed_outside_prefix": "Passed outside top-K",
+            "planned_not_passed": "Planned outside inputs",
+        },
+        inplace=True,
+    )
+    render_sticky_table(ids, sticky_columns=["query_id", "subtask_id"], key="planner_evidence")
+    files = {
+        f"planner_{name}.csv": frame.to_csv(index=False)
+        for name, frame in zip(("summary", "pairwise", "reconciliation"), tables)
+    }
+    st.download_button(
+        "Download Filtered Planner Reports",
+        data=_build_deterministic_zip(files),
+        file_name="planner_reports.zip",
+        mime="application/zip",
+    )
+
+
 def render_ranking_evaluation() -> None:
     st.title("AutoLLMCompose Ranking Evaluation")
 
     with st.sidebar:
         st.header("Input")
-        parent_dir = _render_directory_selector(
-            "Parent runs directory",
-            default_path=DEFAULT_PARENT,
-            key="ranking_eval_dir",
-        )
+        saved = (SAVED_REPORTS / "planner_reconciliation.csv").is_file() and st.radio(
+            "Ranking source", ["Saved reports (item #24)", "Run folders"]
+        ) == "Saved reports (item #24)"
+        if saved:
+            st.caption(f"Ranking source: `{SAVED_REPORTS.relative_to(PROJECT_ROOT)}/`")
+        else:
+            parent_dir = _render_directory_selector(
+                "Parent runs directory", default_path=DEFAULT_PARENT, key="ranking_eval_dir"
+            )
         rbo_p = st.slider(
             "RBO p",
             min_value=0.5,
@@ -2940,10 +3041,24 @@ def render_ranking_evaluation() -> None:
             default=MODE_ORDER,
             help="Evaluation includes only query/subtask cases where all selected modes have usable outputs for the metric being computed.",
         )
-        discovered_rows, discovery_warnings = _discover_query_runs(parent_dir)
-        for warning in discovery_warnings:
-            st.warning(warning)
-        query_options = sorted({str(row["query_id"]) for row in discovered_rows if row.get("query_id")})
+        if st.button("Reload reports"):
+            _load_bundle.clear()
+            _saved_bundle.clear()
+            _load_composition_reports.clear()
+            _discover_query_runs.clear()
+        if saved:
+            try:
+                bundle = _saved_bundle(SAVED_REPORTS, tuple(selected_modes or MODE_ORDER))
+                parent_dir = str(PROJECT_ROOT / Path(bundle.discovered_run_dirs[0]).parent)
+                query_options = sorted(bundle.raw_rows.query_id.unique())
+            except (ValueError, OSError, KeyError, IndexError) as exc:
+                st.error(f"Cannot load saved reports. Select Run folders or restore the ranking_eval export. {exc}")
+                return
+        else:
+            discovered_rows, discovery_warnings = _discover_query_runs(parent_dir)
+            for warning in discovery_warnings:
+                st.warning(warning)
+            query_options = sorted({str(row["query_id"]) for row in discovered_rows if row.get("query_id")})
         query_filter_key = "ranking_eval_shared_query_filter"
         query_options_signature_key = f"{query_filter_key}_options"
         if st.session_state.get(query_options_signature_key) != query_options:
@@ -2958,26 +3073,46 @@ def render_ranking_evaluation() -> None:
             "Query ID",
             query_options,
             default=query_options,
-            help="Shared query filter for ranking similarity and composition workflow reports.",
+            help="Shared query filter for candidate rankings, composition workflows and planner selections.",
             key=query_filter_key,
         )
         st.caption(K_HELP)
-        if st.button("Reload reports"):
-            _load_bundle.clear()
-            _load_composition_reports.clear()
 
     if len(selected_modes) < 2:
         st.warning("Select at least two modes.")
         return
 
-    composition_tab, ranking_tab = st.tabs(["Composition Workflow Evaluation", "Ranking Similarity Evaluation"])
+    composition_tab, ranking_tab, planner_tab = st.tabs(
+        ["Composition Workflow Evaluation", "Ranking Similarity Evaluation", "Planner Selections"]
+    )
     with composition_tab:
         _render_composition_evaluation(parent_dir, list(selected_modes), list(selected_queries_common))
 
-    with ranking_tab:
+    if not saved:
         bundle = _load_bundle(parent_dir, rbo_p, tuple(selected_modes))
-        cases_df = cases_to_frame(bundle.cases)
+    cases_df = cases_to_frame(bundle.cases)
+    selected_queries = selected_queries_common or query_options
+    with st.sidebar:
+        st.header("Filters")
+        subtask_options = []
+        if not bundle.raw_rows.empty:
+            visible = bundle.raw_rows[
+                bundle.raw_rows.query_id.isin(selected_queries) & bundle.raw_rows["mode"].isin(selected_modes)
+            ]
+            subtask_options = sorted(visible.subtask_id.unique().tolist(), key=str)
+        selected_subtasks = st.multiselect("Subtask ID", subtask_options, default=subtask_options)
 
+    with planner_tab:
+        try:
+            tables = planner_view(
+                bundle, selected_modes, selected_queries, selected_subtasks, SAVED_REPORTS if saved else None
+            )
+            _render_planner_selections(tables)
+        except (OSError, ValueError, KeyError) as exc:
+            st.error(f"Could not read planner reports. {exc}")
+
+    with ranking_tab:
+        st.caption("Candidate ranking agreement across modes. See Planner Selections for actual API choices.")
         if bundle.warnings:
             with st.expander(f"Warnings ({len(bundle.warnings)})", expanded=False):
                 for warning in bundle.warnings:
@@ -2997,15 +3132,6 @@ def render_ranking_evaluation() -> None:
             return
 
         with st.sidebar:
-            st.header("Filters")
-            query_options = sorted(cases_df["query_id"].unique().tolist())
-            selected_queries = [query for query in selected_queries_common if query in query_options] or query_options
-            st.caption("Using shared Query ID filter: " + ", ".join(selected_queries))
-
-            visible_cases_df = cases_df[cases_df["query_id"].isin(selected_queries)]
-            subtask_options = sorted(visible_cases_df["subtask_id"].unique().tolist(), key=lambda value: str(value))
-            selected_subtasks = st.multiselect("Subtask ID", subtask_options, default=subtask_options)
-
             selected_metrics = st.multiselect(
                 "Metric",
                 METRIC_NAMES,
@@ -3028,8 +3154,18 @@ def render_ranking_evaluation() -> None:
             st.error("No cases match the selected filters.")
             return
 
-        filtered_matrices, filtered_counts = aggregate_matrices_with_counts(filtered_cases, p=rbo_p)
-        filtered_pairwise = matrices_to_pairwise_table(filtered_matrices, filtered_counts)
+        if (
+            len(filtered_cases) == len(bundle.cases)
+            and selected_modes == bundle.selected_modes
+            and rbo_p == bundle.rbo_p
+        ):
+            filtered_matrices, filtered_counts = bundle.matrices, bundle.pairwise_counts
+            filtered_pairwise = bundle.pairwise_scores
+        else:
+            filtered_matrices, filtered_counts = aggregate_matrices_with_counts(filtered_cases, p=rbo_p)
+            filtered_pairwise = matrices_to_pairwise_table(filtered_matrices, filtered_counts)
+            if saved:
+                st.caption("Recalculated from saved candidate rows for the current filters and RBO setting.")
         pairwise_view = _filter_pairwise(filtered_pairwise, selected_metrics, selected_modes)
 
         fallback_count = sum(case.k_fallback_used for case in filtered_cases)
@@ -3077,6 +3213,14 @@ def render_ranking_evaluation() -> None:
             ),
         )
 
+        _render_ranking_charts(
+            bundle, filtered_matrices, pairwise_view, filtered_cases, selected_modes, selected_metrics, rbo_p
+        )
+
+
+def _render_ranking_charts(
+    bundle, filtered_matrices, pairwise_view, filtered_cases, selected_modes, selected_metrics, rbo_p
+):
     if not bundle.invalid_cases.empty:
         st.subheader("Invalid Evaluation Cases")
         invalid_cols = st.columns(3)
@@ -3103,7 +3247,7 @@ def render_ranking_evaluation() -> None:
                 key="excluded_invalid_cases",
             )
 
-    st.subheader("Overall Mode Similarity")
+    st.subheader("Candidate Ranking Similarity")
     with st.expander("Metric notes", expanded=False):
         for metric in METRIC_NAMES:
             st.markdown(f"**{METRIC_LABELS[metric]}**: {METRIC_HELP[metric]}")
@@ -3151,12 +3295,12 @@ def render_ranking_evaluation() -> None:
     selected_case = next(case for case in filtered_cases if case.case_id == selected_case_id)
 
     k_note = (
-        "fallback K used because qos_hybrid had 0 functional matches"
+        "fallback depth"
         if selected_case.k_fallback_used
-        else "K from qos_hybrid functional-match count"
+        else "shared candidate comparison depth"
     )
     ranked_count = min((len(selected_case.ranked_lists.get(mode, [])) for mode in selected_case.valid_modes), default=0)
-    st.caption(f"K = {selected_case.k} ({k_note}); Spearman uses all {ranked_count} ranked candidates.")
+    st.caption(f"Evaluation K = {selected_case.k} ({k_note}). Spearman uses all {ranked_count} ranked candidates.")
     render_sticky_table(
         top_lists_to_wide_frame(selected_case),
         sticky_columns=["rank"],
@@ -3189,11 +3333,15 @@ def render_ranking_evaluation() -> None:
     if left_mode not in selected_case.top_lists or right_mode not in selected_case.top_lists:
         st.warning("The selected pair is not available for this query/subtask under the current inclusion policy.")
         return
-    ao_depth = overlap_by_depth(
-        selected_case.top_lists[left_mode],
-        selected_case.top_lists[right_mode],
-        selected_case.k,
-    )
+    try:
+        ao_depth = overlap_by_depth(
+            selected_case.top_lists[left_mode],
+            selected_case.top_lists[right_mode],
+            selected_case.k,
+        )
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
     fig = px.line(
         ao_depth,
         x="depth",
