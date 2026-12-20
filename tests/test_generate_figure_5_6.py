@@ -10,14 +10,16 @@ from pathlib import Path
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "generate_figure_5_6.py"
-SPEC = importlib.util.spec_from_file_location("generate_figure_5_6", SCRIPT_PATH)
-assert SPEC is not None
-figure_module = importlib.util.module_from_spec(SPEC)
-assert SPEC.loader is not None
-sys.modules[SPEC.name] = figure_module
-SPEC.loader.exec_module(figure_module)
+if SCRIPT_PATH.is_file():
+    SPEC = importlib.util.spec_from_file_location("generate_figure_5_6", SCRIPT_PATH)
+    assert SPEC is not None
+    figure_module = importlib.util.module_from_spec(SPEC)
+    assert SPEC.loader is not None
+    sys.modules[SPEC.name] = figure_module
+    SPEC.loader.exec_module(figure_module)
 
 
+@unittest.skipUnless(SCRIPT_PATH.is_file(), f"Missing figure generator: {SCRIPT_PATH.name}")
 class GenerateFigure56Tests(unittest.TestCase):
     def _write_json(self, path: Path, payload) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

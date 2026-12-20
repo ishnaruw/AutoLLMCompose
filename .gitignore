@@ -24,7 +24,10 @@ venv/
 # Local environment files
 .env
 *.env
+.env.*
+!.env.example
 PROJECT_CONTEXT.md
+thesis_audit.md
 
 # Build & cache directories
 __pycache__/
@@ -54,8 +57,12 @@ test_endpoint.ipynb
 /paper/figures/
 
 # outputs
-results/*
+/results/
 runs/
+ranking_eval/
+ranking_reports/
+reports/
+/ranking_evaluation_update.md
 
 
 # data + artifacts

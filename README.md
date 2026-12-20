@@ -397,21 +397,24 @@ guards.
 
 ## Testing
 
-Run the full unit test suite:
+Install the development dependencies once from the repository root.
 
 ```bash
-python -m unittest discover -s tests
+.venv/bin/python -m pip install -r requirements-dev.txt
 ```
 
-Run focused tests while changing a subsystem:
+Run the full offline regression suite, or just the ranking and dashboard checks.
 
 ```bash
-python -m unittest tests.test_json_parsing tests.test_output_schemas
-python -m unittest tests.test_ranker_parser
-python -m unittest tests.test_composition_qos_eval
-python -m unittest tests.test_fireworks_model_selection tests.test_groq_failover_backend
-python -m unittest tests.test_live_demo_loader tests.test_composition_visualization_recommendation
+.venv/bin/python -m pytest -q -rs tests
+.venv/bin/python -m pytest -q -rs tests/test_ranking*.py tests/test_dashboard_ranking_reports.py tests/test_live_demo_loader.py
 ```
+
+Use pytest so `tests/conftest.py` blocks Python network calls before test collection.
+No provider keys are required. The live checks under `smoke/` are separate commands.
+Synthetic fixtures run without the ignored experiment folders. Historical replay
+checks require the local May 31 experiment and its ranking export. The five figure
+checks require the missing figure 5.5 and 5.6 generator scripts.
 
 For a quick syntax check:
 

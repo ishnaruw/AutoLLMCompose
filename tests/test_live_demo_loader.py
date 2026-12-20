@@ -3,16 +3,40 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from src.ui import live_demo_catalog as catalog
 from src.ui import live_demo_loader as loader
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RUN_DIR = PROJECT_ROOT / "results/logs/RUNS_MAY_31_NEW_5/fireworks_gpt-oss-120b"
+@pytest.fixture
+def demo_run(tmp_path):
+    """Exercise the real query/API catalog lookups with two synthetic query folders."""
+    query = tmp_path / "q07_20260101T000000"
+    evaluation = query / "evaluation"
+    evaluation.mkdir(parents=True)
+    (tmp_path / "q14_20260101T000000" / "evaluation").mkdir(parents=True)
+    apis = {"no_qos": "newscatcher_v1_aggregation", "qos_pure_llm": "newsnow_news_powered_by_duck_duck_go"}
+    ranking = []
+    scores = []
+    for mode, api in apis.items():
+        folder = query / mode
+        folder.mkdir()
+        steps = [{"step": 1, "subtask_id": "1", "api_id": api}]
+        (folder / "3_selected_s1.json").write_text(json.dumps(steps))
+        (folder / "4_planner.json").write_text(json.dumps({"primary_plan": {"steps": steps}}))
+        ranking.append({"Sub Task": "1", "Selected_API": api, "Mode": mode, "Mode Rank": 1})
+        scores.append({"Mode": mode, "QoS_Adjusted_Composition_Score": 0.8 if mode == "qos_pure_llm" else 0.5})
+    retrieval = [{"Sub Task": "1", "Selected_API": api, "Retrieved Rank": i}
+                 for i, api in enumerate(apis.values(), 1)]
+    for name, rows in (("candidate_api_rankings", ranking), ("retrieval_functional_match", retrieval),
+                       ("composition_qos_eval", scores)):
+        (evaluation / f"query_q07_{name}_rows.json").write_text(json.dumps(rows))
+    return tmp_path
 
 
-def test_scan_run_folder_discovers_dynamic_queries() -> None:
-    scan = loader.scan_run_folder(str(RUN_DIR))
+def test_scan_run_folder_discovers_dynamic_queries(demo_run) -> None:
+    scan = loader.scan_run_folder(str(demo_run))
 
     query_ids = {row["query_id"] for row in scan["queries"]}
 
@@ -21,8 +45,8 @@ def test_scan_run_folder_discovers_dynamic_queries() -> None:
     assert all("query_dir" in row for row in scan["queries"])
 
 
-def test_live_demo_query_loads_scores_and_selected_paths() -> None:
-    bundle = loader.load_live_demo_query(str(RUN_DIR), "q07")
+def test_live_demo_query_loads_scores_and_selected_paths(demo_run) -> None:
+    bundle = loader.load_live_demo_query(str(demo_run), "q07")
 
     rows = {row["Mode"]: row for row in bundle["composition_rows"]}
     paths = bundle["selected_paths"]
@@ -35,8 +59,8 @@ def test_live_demo_query_loads_scores_and_selected_paths() -> None:
     assert any(row["subtask_id"] == "1" for row in bundle["retrieval_rows"])
 
 
-def test_live_demo_query_enriches_retrieval_and_ranking_rows() -> None:
-    bundle = loader.load_live_demo_query(str(RUN_DIR), "q07")
+def test_live_demo_query_enriches_retrieval_and_ranking_rows(demo_run) -> None:
+    bundle = loader.load_live_demo_query(str(demo_run), "q07")
 
     retrieval_row = next(row for row in bundle["retrieval_rows"] if row["api_id"] == "newscatcher_v1_aggregation")
     ranking_row = next(
